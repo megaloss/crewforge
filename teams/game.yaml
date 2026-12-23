@@ -1,0 +1,124 @@
+# Online multiplayer game team. Start a session with it via `/team load game` (or TEAM=game).
+#
+# Flow: game_designer -> game_architect -> [game_artist <-> art_reviewer] -> coder -> code_reviewer
+#       -> game_security -> playtester -> you, with fix loops back to the coder, architect, artist or designer.
+# Targets may be a list: the first role on the team wins, so firing a role reroutes around it.
+description: Online multiplayer game - game design, netcode architecture, 2D art, code, review, anti-cheat security and playtesting.
+purpose: a game-dev team building an online multiplayer game
+
+entry: [game_designer, game_architect]
+roles: [game_designer, game_architect, game_artist, art_reviewer, coder, code_reviewer, game_security, playtester]
+# Off by default; `/hire devops` when the servers need packaging or deployment.
+optional: [devops]
+
+loops:
+  revision: 3
+  design: 2
+  art: 2  # art_reviewer -> game_artist fix rounds
+# The full pipeline is 8 roles long; leave room for fix rounds (default MAX_TURNS_PER_USER_MESSAGE).
+max_turns: 18
+
+router_hints:
+  game_architect: For a purely technical question (engine, netcode, servers, protocol)
+  coder: For a small, clear code change or bug fix
+  game_artist: For new or changed sprites, tiles, icons or UI art
+  art_reviewer: To review or critique existing art assets
+  playtester: To test or playtest the current build
+  devops: To package, deploy or scale the game servers
+
+flow:
+  game_designer:
+    outcomes:
+      SPEC_READY:
+        to: game_architect
+        when: the game design is complete enough to build the next playable
+    no_outcome: key design details are missing and you asked the user
+
+  game_architect:
+    outcomes:
+      READY:
+        to: coder
+        when: the design is complete and needs no new or changed art
+      ART_NEEDED:
+        to: [game_artist, coder]
+        when: the design is complete and new or changed art assets must be made first
+      QUESTIONS:
+        to: [game_designer, user]
+        loop: design
+        when: you have open questions or push-back
+    no_outcome: you only answered a question
+
+  game_artist:
+    outcomes:
+      ASSETS_READY:
+        to: [art_reviewer, coder]
+        when: the assets are written, checked with view_image and listed in the manifest
+      QUESTIONS:
+        to: [game_designer, user]
+        loop: design
+        when: the art direction is unclear and you have questions
+    no_outcome: you only answered a question
+
+  art_reviewer:
+    outcomes:
+      PASS:
+        to: coder
+        when: the assets are good enough to build with
+      FIX_ART:
+        to: game_artist
+        loop: art
+        when: assets need changes (list each asset path with a concrete fix)
+    no_outcome: you only answered a question
+
+  coder:
+    files_written: [code_reviewer, game_security, playtester]
+
+  code_reviewer:
+    outcomes:
+      PASS:
+        to: [game_security, playtester]
+        when: the code is good to go
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: there are bugs, edge cases, or security flaws the coder must fix
+      FIX_ARCH:
+        to: game_architect
+        loop: revision
+        when: the design itself is flawed and must return to the architect
+    default: [game_security, playtester]
+
+  game_security:
+    outcomes:
+      PASS:
+        to: [playtester, user]
+        when: there are no real security or cheating issues
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: there are exploits or security flaws the coder must fix
+      FIX_ARCH:
+        to: game_architect
+        loop: revision
+        when: the design itself trusts the client or is otherwise insecure
+
+  playtester:
+    outcomes:
+      PASS:
+        to: user
+        when: the build plays as designed
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: you found bugs, crashes or desyncs the coder must fix
+      FIX_ART:
+        to: [game_artist, coder]
+        loop: revision
+        when: assets are missing, broken or do not match the style guide
+      FIX_DESIGN:
+        to: [game_designer, user]
+        loop: revision
+        when: the design itself has a problem (balance, unclear or conflicting rules)
+
+  devops:
+    files_written: code_reviewer

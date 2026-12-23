@@ -10,10 +10,12 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 
 from .approvals import approval_requests, enforce
-from .config import AgentConfig, settings
+from .config import settings
 from .context import render_for_agent
+from .images import with_images
 from .llm import LLMFactory
 from .state import AgentLoopState, TeamState
+from .team import AgentConfig, active_roster, current_team, team_instructions
 
 PROGRESS_MARKER = "PROGRESS (incomplete)"
 
@@ -39,21 +41,13 @@ LOW_BUDGET_STEPS = 2
 EMPTY_REPLY = "(no reply: agent ended without a message)"
 
 
-def load_skill(config: AgentConfig) -> str:
-    path = config.skill_path
-    if not path.exists():
-        raise FileNotFoundError(f"Skill file not found: {path}")
-    return path.read_text(encoding="utf-8").strip()
-
-
 def _tool_steps(messages: Sequence) -> int:
     return sum(1 for m in messages if isinstance(m, AIMessage) and m.tool_calls)
 
 
 def build_agent_loop(config: AgentConfig, tools: list[BaseTool], llm_factory: LLMFactory):
-    skill = load_skill(config) + (CONTINUE_NOTE if tools else "")
+    skill = config.prompt + (CONTINUE_NOTE if tools else "")
     limit = config.max_tool_steps
-    system = SystemMessage(content=skill)
     llm = llm_factory(config.model, config.temperature)
     with_tools = llm.bind_tools(tools) if tools else llm
     # Keeps tools bound (the history contains tool calls) but forbids new ones.
@@ -61,16 +55,19 @@ def build_agent_loop(config: AgentConfig, tools: list[BaseTool], llm_factory: LL
 
     async def call_model(state: AgentLoopState) -> dict:
         steps = _tool_steps(state["messages"])
+        instructions = state.get("instructions", "")
+        prompt = skill + (f"\n\n{instructions}" if instructions else "")
+        # view_image pictures go in as user messages after the tool results.
+        messages = with_images(state["messages"])
         if tools and steps >= limit:
             # A final user message is followed far more reliably than a system-prompt addition.
             request = HumanMessage(content=TOOL_BUDGET_REQUEST)
-            response = await wrap_up.ainvoke([system, *state["messages"], request])
+            response = await wrap_up.ainvoke([SystemMessage(content=prompt), *messages, request])
         else:
             left = limit - steps
-            prompt = system
             if tools and left <= LOW_BUDGET_STEPS:
-                prompt = SystemMessage(content=skill + LOW_BUDGET_NOTE.format(left=left))
-            response = await with_tools.ainvoke([prompt, *state["messages"]])
+                prompt += LOW_BUDGET_NOTE.format(left=left)
+            response = await with_tools.ainvoke([SystemMessage(content=prompt), *messages])
         response.name = config.name
         return {"messages": [response]}
 
@@ -108,9 +105,13 @@ def build_agent_loop(config: AgentConfig, tools: list[BaseTool], llm_factory: LL
     return graph.compile(name=config.name)
 
 
+FILE_WRITERS = {"write_file", "generate_image"}
+
+
 def wrote_files(messages: Sequence) -> bool:
     return any(
-        isinstance(m, ToolMessage) and m.name == "write_file" and m.status != "error"
+        isinstance(m, ToolMessage) and m.name in FILE_WRITERS and m.status != "error"
+        and not m.text.startswith("Error:")
         for m in messages
     )
 
@@ -123,7 +124,10 @@ def tool_log(messages: Sequence) -> str:
         if isinstance(m, AIMessage)
         for call in m.tool_calls
     }
-    entries: dict[str, list[str]] = {"read_file": [], "search_files": [], "web_search": [], "write_file": []}
+    entries: dict[str, list[str]] = {
+        "read_file": [], "search_files": [], "web_search": [], "write_file": [],
+        "view_image": [], "generate_image": [],
+    }
     for m in messages:
         if not isinstance(m, ToolMessage) or m.status == "error" or m.tool_call_id not in calls:
             continue
@@ -140,6 +144,11 @@ def tool_log(messages: Sequence) -> str:
             item = repr(str(args.get("query", "")))
         elif call["name"] == "write_file":
             item = args.get("path", "?")
+        elif call["name"] == "view_image" and not m.text.startswith("Error:"):
+            item = ", ".join(args.get("paths") or [])
+        elif call["name"] == "generate_image" and not m.text.startswith("Error:"):
+            refs = args.get("references") or []
+            item = args.get("path", "?") + (f" (from {', '.join(refs)})" if refs else "")
         else:
             continue
         if item not in entries[call["name"]]:
@@ -150,6 +159,8 @@ def tool_log(messages: Sequence) -> str:
         "search_files": "Searched",
         "web_search": "Web searches",
         "write_file": "Files written",
+        "view_image": "Images viewed",
+        "generate_image": "Images generated",
     }
     parts = [f"{labels[name]}: {', '.join(items)}" for name, items in entries.items() if items]
     return "Tool log: " + "; ".join(parts) if parts else ""
@@ -183,7 +194,9 @@ def build_agent_node(config: AgentConfig, tools: list[BaseTool], llm_factory: LL
         )
         if resuming:
             context[-1] = HumanMessage(content=f"{context[-1].content}\n\n{resume_hint(own_notes[-1].text)}")
-        result = await loop.ainvoke({"messages": context})
+        team = current_team(state)
+        instructions = team_instructions(team, config.name, active_roster(state, team))
+        result = await loop.ainvoke({"messages": context, "instructions": instructions})
         private = result["messages"][len(context):]
         final = next((m for m in reversed(private) if isinstance(m, AIMessage)), None)
         text = (final.text.strip() if final else "") or EMPTY_REPLY

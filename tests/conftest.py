@@ -5,15 +5,31 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from devteam.config import settings
+from crewforge.config import settings
 
-# Distinctive phrase from each skill file -> agent name (checked in order).
+# Distinctive phrase from each role prompt -> agent name (checked in order).
 SKILL_MARKERS = {
     "Product/UX Designer": "designer",
     "System Architect": "system_architect",
     "full-stack Developer": "coder",
     "Code Reviewer": "code_reviewer",
     "Application Security Engineer": "cybersec",
+    "Game Designer": "game_designer",
+    "Game Architect": "game_architect",
+    "Game Artist": "game_artist",
+    "Game Security Engineer": "game_security",
+    "Art Director": "art_reviewer",
+    "Playtester": "playtester",
+    "DevOps Engineer": "devops",
+    "Platform/DevOps Architect": "devops_architect",
+    "Kubernetes Engineer": "k8s_engineer",
+    "Technical Writer": "tech_writer",
+    "Release Manager": "release_manager",
+    "Game Engine Architect": "engine_architect",
+    "Level Designer": "level_designer",
+    "Sound Designer": "sound_designer",
+    "Narrative Designer": "narrative_designer",
+    "Build and Release Engineer": "game_release",
 }
 
 
@@ -66,4 +82,5 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "web_search_fallback", "openrouter")
     monkeypatch.setattr(settings, "searxng_manage", False)
     monkeypatch.setattr(settings, "verbose", False)
+    monkeypatch.setattr(settings, "team", "app")
     return settings

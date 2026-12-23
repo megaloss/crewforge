@@ -14,8 +14,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, tool
 
 from .config import settings
+from .images import generate_image, view_image
 from .llm import make_openrouter_llm
 from .searxng import searxng_service
+from .workspace import IMAGE_SUFFIXES, _secret_error, is_secret, safe_path, workspace_root  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -25,38 +27,9 @@ IGNORED_DIRS = {
 }
 SANDBOX_HOST_ERROR = "Error: 'podman' binary not found on host."
 
-# Whatever an agent reads is sent to the LLM provider, so secret files are never read.
-SECRET_PATTERNS = (".env*", "*.pem", "*.key")
-SECRET_ALLOWED = {".env.example", ".env.sample", ".env.template"}
 MAX_SEARCH_RESULTS = 100
 MAX_SEARCH_FILE_BYTES = 1_000_000
 MAX_SEARCH_LINE_CHARS = 200
-
-
-def workspace_root() -> Path:
-    root = settings.workspace_dir.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def safe_path(rel_path: str) -> Path:
-    """Resolve `rel_path` inside the workspace, rejecting anything that escapes it."""
-    root = workspace_root()
-    target = (root / rel_path).resolve()
-    if not target.is_relative_to(root):
-        raise ValueError(f"Blocked path outside workspace: {rel_path}")
-    return target
-
-
-def is_secret(path: Path) -> bool:
-    name = path.name.lower()
-    if name in SECRET_ALLOWED:
-        return False
-    return any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_PATTERNS)
-
-
-def _secret_error(path: str) -> str:
-    return f"Error: {path} may contain secrets and cannot be read. Use the matching .env.example instead."
 
 
 def truncate_middle(text: str, limit: int) -> str:
@@ -97,6 +70,11 @@ def read_file(path: str, start_line: int = 1) -> str:
         return f"Error: {path} does not exist or is not a file."
     if is_secret(target):
         return _secret_error(path)
+    if target.suffix.lower() in IMAGE_SUFFIXES:
+        return f"Error: {path} is an image; use view_image to look at it."
+    with target.open("rb") as f:
+        if b"\0" in f.read(8192):
+            return f"Error: {path} is a binary file and cannot be read as text."
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     if not lines:
         return "(empty file)"
@@ -274,7 +252,7 @@ async def run_in_podman(command: str, network: bool = False) -> str:
     Set network=True only for commands that need internet (e.g. `pip install`);
     the host may deny it.
     """
-    name = f"devteam-sandbox-{uuid.uuid4().hex[:12]}"
+    name = f"crewforge-sandbox-{uuid.uuid4().hex[:12]}"
     cmd = build_podman_cmd(command, network, name)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -419,5 +397,9 @@ async def web_search(query: str) -> str:
 
 
 LOCAL_TOOLS: dict[str, BaseTool] = {
-    t.name: t for t in (write_file, read_file, list_files, search_files, run_in_podman, web_search)
+    t.name: t
+    for t in (
+        write_file, read_file, list_files, search_files, run_in_podman, web_search,
+        view_image, generate_image,
+    )
 }

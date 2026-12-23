@@ -4,9 +4,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from devteam import tools
-from devteam.cli import ChatSession
-from devteam.graph import build_app
+from crewforge import tools
+from crewforge.cli import ChatSession
+from crewforge.graph import build_app
 
 CONFIG = {"configurable": {"thread_id": "t1"}, "recursion_limit": 25}
 
@@ -21,8 +21,8 @@ def test_full_cycle_keeps_tool_traffic_private(scripted, isolated_settings):
             tool_call("write_file", path="hello.py", content="print('hi')\n"),
             AIMessage("Wrote hello.py"),
         ],
-        "code_reviewer": [AIMessage("Good.\nVERDICT: PASS")],
-        "cybersec": [AIMessage("Safe.\n**VERDICT: PASS**")],
+        "code_reviewer": [AIMessage("Good.\nOUTCOME: PASS")],
+        "cybersec": [AIMessage("Safe.\n**OUTCOME: PASS**")],
     })
 
     async def go():
@@ -43,24 +43,27 @@ def test_full_cycle_keeps_tool_traffic_private(scripted, isolated_settings):
     reviewer_input = next(msgs for agent, msgs in model.calls if agent == "code_reviewer")
     assert reviewer_input[-1].type == "human"
     assert "[CODER]:\nWrote hello.py" in reviewer_input[-1].text
+    # Its outcome lines are generated from the team flow.
+    assert "- OUTCOME: PASS if the code is good to go (goes to cybersec)." in reviewer_input[0].text
+    assert state["team"] == "app" and "cybersec" in state["roster"]
 
 
 def test_designer_architect_loop_then_hand_off_to_coder(scripted):
     factory, model = scripted({
         "designer": [
-            AIMessage("Todo spec.\nHANDOFF: ARCHITECT"),
-            AIMessage("Use SQLite.\nHANDOFF: ARCHITECT"),
+            AIMessage("Todo spec.\nOUTCOME: SPEC_READY"),
+            AIMessage("Use SQLite.\nOUTCOME: SPEC_READY"),
         ],
         "system_architect": [
-            AIMessage("Which storage?\nHANDOFF: DESIGNER"),
-            AIMessage("Design done.\nHANDOFF: CODER"),
+            AIMessage("Which storage?\nOUTCOME: QUESTIONS"),
+            AIMessage("Design done.\nOUTCOME: READY"),
         ],
         "coder": [AIMessage("Nothing to write yet.")],
     })
 
     async def go():
         app = await build_app(InMemorySaver(), factory)
-        await app.ainvoke({"messages": [HumanMessage("@designer todo app")], "design_rounds": 0}, CONFIG)
+        await app.ainvoke({"messages": [HumanMessage("@designer todo app")], "loop_counts": {}}, CONFIG)
         return (await app.aget_state(CONFIG)).values
 
     state = asyncio.run(go())
@@ -68,7 +71,7 @@ def test_designer_architect_loop_then_hand_off_to_coder(scripted):
     assert [m.name for m in state["messages"][1:]] == [
         "designer", "system_architect", "designer", "system_architect", "coder",
     ]
-    assert state["design_rounds"] == 1
+    assert state["loop_counts"] == {"design": 1}
     # The designer sees the architect's questions when it is called back.
     second_designer_input = [msgs for agent, msgs in model.calls if agent == "designer"][1]
     assert "[SYSTEM_ARCHITECT]:\nWhich storage?" in second_designer_input[-1].text

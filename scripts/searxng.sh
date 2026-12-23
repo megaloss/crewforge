@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Local SearXNG instance for the devteam web_search tool.
+# Local SearXNG instance for the crewforge web_search tool.
 # Usage: scripts/searxng.sh start|stop|restart|status|logs
 set -euo pipefail
 
-NAME="${SEARXNG_CONTAINER:-devteam-searxng}"
+NAME="${SEARXNG_CONTAINER:-crewforge-searxng}"
 IMAGE="${SEARXNG_IMAGE:-docker.io/searxng/searxng:latest}"
 PORT="${SEARXNG_PORT:-8888}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

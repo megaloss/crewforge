@@ -1,6 +1,6 @@
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from devteam.context import CONTINUE_PROMPT, render_for_agent
+from crewforge.context import CONTINUE_PROMPT, render_for_agent
 
 
 def test_render_labels_speakers_drops_tool_traffic_and_merges_roles():

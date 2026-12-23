@@ -5,9 +5,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, Interrupt
 
-from devteam import cli, tools
-from devteam.approvals import refusal
-from devteam.graph import build_app, tools_for_agent
+from crewforge import cli, tools
+from crewforge.approvals import refusal
+from crewforge.graph import build_app, tools_for_agent
 
 CONFIG = {"configurable": {"thread_id": "t1"}, "recursion_limit": 25}
 

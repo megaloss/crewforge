@@ -4,11 +4,12 @@ from dataclasses import replace
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from devteam import config, tools
-from devteam.agents import CONTINUE_NOTE, PROGRESS_MARKER, build_agent_loop
-from devteam.config import AGENTS
-from devteam.graph import build_app
-from devteam.tools import LOCAL_TOOLS
+from crewforge import tools
+from crewforge.agents import CONTINUE_NOTE, PROGRESS_MARKER, build_agent_loop
+from crewforge.config import settings
+from crewforge.graph import build_app
+from crewforge.team import catalog, load_role
+from crewforge.tools import LOCAL_TOOLS
 
 CONFIG = {"configurable": {"thread_id": "t1"}, "recursion_limit": 25}
 
@@ -18,7 +19,7 @@ def list_call(i: int) -> AIMessage:
 
 
 def test_agent_is_warned_before_tool_budget_runs_out_and_then_wraps_up(scripted):
-    coder = replace(AGENTS["coder"], max_tool_steps=3)
+    coder = replace(catalog().roles["coder"], max_tool_steps=3)
     factory, model = scripted({"coder": [list_call(1), list_call(2), list_call(3), AIMessage("Summary.")]})
     loop = build_agent_loop(coder, [LOCAL_TOOLS["list_files"]], factory)
 
@@ -36,11 +37,8 @@ def test_agent_is_warned_before_tool_budget_runs_out_and_then_wraps_up(scripted)
 
 def test_tool_steps_can_be_set_per_role(monkeypatch):
     monkeypatch.setenv("CODER_MAX_TOOL_STEPS", "25")
-    assert config._agent("coder", "m", 0.1, "coder.md", description="").max_tool_steps == 25
-    assert config._agent("cybersec", "m", 0.1, "cybersec.md", description="").max_tool_steps == (
-        config.settings.max_tool_steps
-    )
-
+    assert load_role(settings.roles_dir / "coder.md").max_tool_steps == 25
+    assert load_role(settings.roles_dir / "cybersec.md").max_tool_steps == settings.max_tool_steps
 
 
 def _call(name: str, call_id: str, **args) -> AIMessage:
@@ -48,7 +46,7 @@ def _call(name: str, call_id: str, **args) -> AIMessage:
 
 
 def test_out_of_steps_posts_progress_note_with_tool_log_and_continue_resumes(scripted, monkeypatch):
-    monkeypatch.setitem(AGENTS, "coder", replace(AGENTS["coder"], max_tool_steps=3))
+    monkeypatch.setitem(catalog().roles, "coder", replace(catalog().roles["coder"], max_tool_steps=3))
     (tools.workspace_root() / "a.py").write_text("def main(): pass\n")
     factory, model = scripted({
         "coder": [

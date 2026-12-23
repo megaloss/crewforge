@@ -47,11 +47,11 @@ class SearxngService:
 
     @property
     def _users_dir(self) -> Path:
-        return Path(tempfile.gettempdir()) / f"devteam-searxng-{self._url.port or 80}"
+        return Path(tempfile.gettempdir()) / f"crewforge-searxng-{self._url.port or 80}"
 
     @property
     def log_path(self) -> Path:
-        return Path(tempfile.gettempdir()) / "devteam-searxng-start.log"
+        return Path(tempfile.gettempdir()) / "crewforge-searxng-start.log"
 
     def should_manage(self) -> bool:
         uses_searxng = "searxng" in (settings.web_search_engine, settings.web_search_fallback)

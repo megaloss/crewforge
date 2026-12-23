@@ -1,4 +1,4 @@
-"""Runtime configuration.
+"""Runtime configuration. Roles and team presets live in `roles/` and `teams/` (see crewforge/team.py).
 
 `.env` is loaded before any setting is read, so every value below can be set there.
 """
@@ -56,15 +56,14 @@ class Settings:
     llm_max_retries: int = 2
 
     workspace_dir: Path = PROJECT_ROOT / "workspace"
-    skills_dir: Path = PROJECT_ROOT / "skills"
+    roles_dir: Path = PROJECT_ROOT / "roles"
+    teams_dir: Path = PROJECT_ROOT / "teams"
+    team: str = "app"
     db_path: Path = PROJECT_ROOT / "chat_history.sqlite"
     verbose: bool = False
 
     supervisor_model: str = "mistralai/mistral-5-nano"
-    enable_designer: bool = True
     max_turns_per_user_message: int = 12
-    max_revisions: int = 3
-    max_design_rounds: int = 2
     max_tool_steps: int = 15
     max_context_tokens: int = 24_000
     router_history_messages: int = 12
@@ -89,10 +88,13 @@ class Settings:
     web_search_max_results: int = 3
     web_search_max_per_turn: int = 3
 
-    @property
-    def recursion_limit(self) -> int:
-        # Each agent turn costs 2 parent steps (supervisor + agent); leave headroom.
-        return 2 * self.max_turns_per_user_message + 5
+    image_gen: str = "ask"
+    image_model: str = "bytedance-seed/seedream-5-0-flash"
+    image_gen_max_per_turn: int = 4
+    image_timeout_sec: int = 180
+    view_image_max_per_turn: int = 8
+
+    mcp_writes: str = "ask"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -110,20 +112,25 @@ class Settings:
         fallbacks = (*SEARCH_ENGINES, "none")
         if fallback not in fallbacks:
             raise ValueError(f"WEB_SEARCH_FALLBACK must be one of {fallbacks}, got {fallback!r}")
+        image_gen = _env_str("IMAGE_GEN", d.image_gen).lower()
+        if image_gen not in NETWORK_MODES:
+            raise ValueError(f"IMAGE_GEN must be one of {NETWORK_MODES}, got {image_gen!r}")
+        mcp_writes = _env_str("MCP_WRITES", d.mcp_writes).lower()
+        if mcp_writes not in NETWORK_MODES:
+            raise ValueError(f"MCP_WRITES must be one of {NETWORK_MODES}, got {mcp_writes!r}")
         return cls(
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip() or None,
             openrouter_base_url=_env_str("OPENROUTER_BASE_URL", d.openrouter_base_url),
             llm_timeout_sec=_env_int("LLM_TIMEOUT_SEC", d.llm_timeout_sec),
             llm_max_retries=_env_int("LLM_MAX_RETRIES", d.llm_max_retries),
             workspace_dir=_env_path("WORKSPACE_DIR", d.workspace_dir),
-            skills_dir=_env_path("SKILLS_DIR", d.skills_dir),
+            roles_dir=_env_path("ROLES_DIR", d.roles_dir),
+            teams_dir=_env_path("TEAMS_DIR", d.teams_dir),
+            team=_env_str("TEAM", d.team),
             db_path=_env_path("CHAT_DB_PATH", d.db_path),
             verbose=os.getenv("VERBOSE", "0") == "1",
             supervisor_model=_env_str("SUPERVISOR_MODEL", d.supervisor_model),
-            enable_designer=_env_bool("ENABLE_DESIGNER", d.enable_designer),
             max_turns_per_user_message=_env_int("MAX_TURNS_PER_USER_MESSAGE", d.max_turns_per_user_message),
-            max_revisions=_env_int("MAX_REVISIONS", d.max_revisions),
-            max_design_rounds=_env_int("MAX_DESIGN_ROUNDS", d.max_design_rounds),
             max_tool_steps=_env_int("MAX_TOOL_STEPS", d.max_tool_steps),
             max_context_tokens=_env_int("MAX_CONTEXT_TOKENS", d.max_context_tokens),
             router_history_messages=_env_int("ROUTER_HISTORY_MESSAGES", d.router_history_messages),
@@ -144,6 +151,12 @@ class Settings:
             web_search_model=_env_str("WEB_SEARCH_MODEL", d.web_search_model),
             web_search_max_results=_env_int("WEB_SEARCH_MAX_RESULTS", d.web_search_max_results),
             web_search_max_per_turn=_env_int("WEB_SEARCH_MAX_PER_TURN", d.web_search_max_per_turn),
+            image_gen=image_gen,
+            image_model=_env_str("IMAGE_MODEL", d.image_model),
+            image_gen_max_per_turn=_env_int("IMAGE_GEN_MAX_PER_TURN", d.image_gen_max_per_turn),
+            image_timeout_sec=_env_int("IMAGE_TIMEOUT_SEC", d.image_timeout_sec),
+            view_image_max_per_turn=_env_int("VIEW_IMAGE_MAX_PER_TURN", d.view_image_max_per_turn),
+            mcp_writes=mcp_writes,
         )
 
 
@@ -151,84 +164,22 @@ settings = Settings.from_env()
 
 
 # ---------------------------------------------------------------------------
-# MCP servers. Agents reference them by key in `AgentConfig.mcp_servers`.
+# MCP servers. Roles reference them by key in their `mcp_servers` front matter:
+# `domain_knowledge` (system_architect, devops_architect) and `git` (release_manager).
+# Tools that are not read-only (MCP readOnlyHint) need approval per MCP_WRITES.
 # ---------------------------------------------------------------------------
 MCP_SERVERS: dict[str, dict] = {
     # "domain_knowledge": {
     #     "transport": "http",
     #     "url": "https://docs.langchain.com/mcp",  # Replace with your domain MCP URL
     # },
-    # "repo_tools": {
+    # "git": {
     #     "transport": "stdio",
-    #     "command": "python",
-    #     "args": ["path/to/repo_mcp_server.py"],
+    #     "command": "uvx",
+    #     "args": ["mcp-server-git", "--repository", "workspace"],
     # },
-}
-
-
-@dataclass(frozen=True)
-class AgentConfig:
-    name: str
-    model: str
-    temperature: float
-    skill_file: str
-    description: str  # shown to the router LLM
-    mcp_servers: tuple[str, ...] = ()
-    local_tools: tuple[str, ...] = ()
-    max_tool_steps: int = 15
-
-    @property
-    def skill_path(self) -> Path:
-        return settings.skills_dir / self.skill_file
-
-
-def _agent(
-    name: str, model: str, temperature: float, skill_file: str, max_tool_steps: int | None = None, **kwargs
-) -> AgentConfig:
-    # Per-agent env overrides, e.g. CODER_MODEL=mistralai/mistral-5-large, CODER_MAX_TOOL_STEPS=25.
-    # Without a per-agent value, MAX_TOOL_STEPS applies.
-    return AgentConfig(
-        name=name,
-        model=_env_str(f"{name.upper()}_MODEL", model),
-        temperature=temperature,
-        skill_file=skill_file,
-        max_tool_steps=_env_int(f"{name.upper()}_MAX_TOOL_STEPS", max_tool_steps or settings.max_tool_steps),
-        **kwargs,
-    )
-
-
-DESIGNER = _agent(
-    "designer", "mistralai/mistral-5-nano", 0.3, "designer.md",
-    description="turns the user's idea into a product spec (features, user flows, screens, data); "
-    "asks the user when product details are missing.",
-    local_tools=("list_files", "search_files", "read_file", "web_search"),
-)
-
-AGENTS: dict[str, AgentConfig] = {
-    a.name: a
-    for a in (
-        *((DESIGNER,) if settings.enable_designer else ()),
-        _agent(
-            "system_architect", "mistralai/mistral-5-nano", 0.2, "architect.md",
-            description="designs the technical architecture, answers technical design questions; "
-            "never assumes, sends open questions or push-back back up the pipeline.",
-            mcp_servers=("domain_knowledge",),
-            local_tools=("list_files", "search_files", "read_file", "web_search"),
-        ),
-        _agent(
-            "coder", "mistralai/mistral-5-flash", 0.2, "coder.md",
-            description="writes or updates the actual code.",
-            local_tools=("list_files", "search_files", "read_file", "write_file", "run_in_podman"),
-        ),
-        _agent(
-            "cybersec", "mistralai/mistral-5-nano", 0.1, "cybersec.md",
-            description="checks designs/code for security vulnerabilities.",
-            local_tools=("list_files", "search_files", "read_file", "web_search"),
-        ),
-        _agent(
-            "code_reviewer", "mistralai/mistral-5-flash", 0.1, "code_reviewer.md",
-            description="checks code for bugs, edge cases, and maintainability.",
-            local_tools=("list_files", "search_files", "read_file", "run_in_podman"),
-        ),
-    )
+    "git": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/"
+    },
 }

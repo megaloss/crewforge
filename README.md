@@ -1,29 +1,88 @@
-# my-langgraph-app: multi-agent dev team
+# CrewForge
 
-A CLI chat with an app-dev "team" built on [LangGraph](https://langchain-ai.github.io/langgraph/):
+Forge AI crews for any job. CrewForge is a CLI chat with a configurable team of AI agents built on
+[LangGraph](https://langchain-ai.github.io/langgraph/). Roles and team flows are defined in files, not
+code, and each chat session can hire and fire roles.
+
+- **Roles** (`roles/<name>.md`): everyone who can be hired. YAML front matter (model, tools, aliases, ...)
+  followed by the role's prompt.
+- **Team presets** (`teams/<name>.yaml`): who starts on the team, optional roles, and the flow between
+  them. Presets: `app` (default, the original app-dev team), `game` (online multiplayer game),
+  `game_offline` (offline single-player game) and `devops` (platform/Kubernetes).
+- **Session roster**: the roles active in a chat session. Stored with the session, so `/hire` and `/fire`
+  only affect that session and survive restarts.
+
+### Presets
+
+`app` (default):
 
 | Role | Does |
 | --- | --- |
-| `designer` (optional) | Turns the idea into a product spec, asks you about missing details; hands off with `HANDOFF: ARCHITECT`. |
-| `system_architect` | Designs the solution without assumptions; hands off with `HANDOFF: CODER`, or sends questions/push-back back with `HANDOFF: DESIGNER`. |
+| `designer` | Turns the idea into a product spec, asks you about missing details. |
+| `system_architect` | Designs the solution without assumptions; sends questions/push-back to the designer. |
 | `coder` | Writes files in `workspace/` and runs checks in a Podman sandbox. |
-| `code_reviewer` | Reviews and tests the code; ends with `VERDICT: PASS / FIX_CODER / FIX_ARCH`. |
-| `cybersec` | Security review; same verdict format. |
+| `code_reviewer` | Reviews and tests the code. |
+| `cybersec` | Security review. |
 
-A supervisor routes the work:
-
+```text
+you: new idea or @role
+  |
+  v
+designer <----------------+
+  | SPEC_READY            | QUESTIONS
+  v                       |
+system_architect ---------+
+  | READY             ^ FIX_ARCH
+  v                   |
+coder <-FIX_CODER-+   |
+  | files written |   |
+  v               |   |
+code_reviewer ----+---+ (revision loop)
+  | PASS          |   |
+  v               |   |
+cybersec ---------+---+
+  | PASS
+  v
+you
 ```
-user ─► (LLM router or @mention) ─► designer ─HANDOFF─► architect ─HANDOFF─► coder ─wrote files─► code_reviewer ─PASS─► cybersec ─PASS─► done
-                                       ▲                  │  ▲                ▲                       │                    │
-                                       └─── questions/ ───┘  └──── FIX_ARCH ──┴─────── FIX_CODER ─────┴────────────────────┘
-                                            push-back
-```
 
-- New ideas start at the designer (or the architect if the designer is disabled).
-- The architect never assumes: open questions or push-back go to the designer, or to you when there is no
-  designer or after `MAX_DESIGN_ROUNDS` round trips. The designer asks you when it needs a product decision.
-- An agent that ends without a handoff (e.g. it asked you questions) returns control to you.
-- The loop stops after `MAX_REVISIONS` fix cycles or `MAX_TURNS_PER_USER_MESSAGE` agent turns.
+`game` (online multiplayer): `game_designer` (game design doc, multiplayer modes, asset list) →
+`game_architect` (authoritative server, netcode, protocol) → `game_artist` (style guide, generated and
+edited sprites, asset manifest; only on `ART_NEEDED`) ⇄ `art_reviewer` (looks at the art, sends `FIX_ART`
+requests back, at most `art` loop rounds) → `coder` → `code_reviewer` → `game_security` (cheating, server
+authority, rate limits) → `playtester` (headless bots and simulated clients). `devops` (packaging and
+deployment) is optional: `/hire devops`. Playtest failures loop back to the coder, artist or designer.
+The game team allows 18 agent turns per message (`max_turns`).
+
+`game_offline` (offline single-player): `game_designer` → `engine_architect` (game loop, scenes, data-driven
+content, save/load, packaging) → `game_artist` ⇄ `art_reviewer` → `coder` → `code_reviewer` → `playtester`
+(scripted headless play, save/load, every level finishable). No security role. Optional, `/hire` when
+needed: `level_designer` (levels as data, checks they can be finished), `sound_designer` (synthesized SFX
+and music loops), `narrative_designer` (story and dialogue as data), `game_release` (versioned builds and
+itch.io packages). Playtest failures loop back to the coder, artist, level designer or designer.
+
+`devops` (platform): `devops_architect` (designs from the organization's standards, read through the
+`domain_knowledge` MCP server) → `k8s_engineer` (Kustomize/Helm manifests with secure defaults, validated
+offline with kustomize/helm/kubeconform) → `cybersec` (includes infrastructure checks) → `tech_writer`
+(README, runbooks, ADRs, CHANGELOG) → `release_manager` (branches, Conventional Commits, tags and pull
+requests through the `git` MCP server). Security findings loop back to the engineer or architect.
+
+### How the flow works
+
+- An `@mention` or an LLM router picks who handles a user message; the router sends new ideas to the
+  first `entry` role on the team and only sees active roles.
+- Each role ends with one `OUTCOME: <NAME>` line. The allowed outcomes and where they go are generated
+  from the team flow and the current roster and appended to the role's prompt, so role prompts never
+  hard-code who comes next.
+- Targets can be fallback lists (`to: [game_artist, coder]`): the first role on the team wins. Firing a role
+  reroutes around it; when no listed role is on the team, control returns to you.
+- `files_written` routes a role that wrote files without an outcome (the coder). `default` applies when
+  there is no outcome; `no_outcome` tells the role when it may end without one.
+- Outcomes with a `loop` (e.g. `revision`, `design`) are capped per user message by the team's `loops`;
+  at the cap control returns to you. The run also stops after the team's `max_turns` agent turns
+  (default `MAX_TURNS_PER_USER_MESSAGE`).
+- A hired role without a flow entry in the team is a consultant: it answers when addressed, then hands
+  back to you.
 
 Each agent runs its tool loop privately; only its final reply goes into the shared conversation.
 
@@ -32,7 +91,49 @@ chat (Done / Findings with file:line / Changed / Next) followed by an exact tool
 searched and wrote. Unfinished work is never passed down the pipeline; control returns to you. Type
 `continue` (or `go on`, `resume`, optionally with extra instructions) or `@<role> ...` to resume: the agent
 is told which files it already read and starts at the Next list.
-The exact behaviour of each role lives in its prompt in `skills/`.
+
+### Team commands
+
+| Command | Does |
+| --- | --- |
+| `/team` | Show the session's team, optional roles and other roles you can hire. |
+| `/team list` | List presets. |
+| `/team load <preset>` | Switch this session to a preset (resets the roster and loop counters). |
+| `/hire <role> ...` / `/fire <role> ...` | Add/remove roles for this session (names or aliases). |
+| `/flow` / `/flow mermaid` | Show the effective flow of the active roles (text or Mermaid). |
+| `/team save <name>` | Save the current roster as a new preset `teams/<name>.yaml` and use it. |
+| `/team reload` | Re-read `roles/` and `teams/` after editing them; errors keep the old config. |
+
+### Adding roles and teams
+
+A role file, e.g. `roles/narrative_designer.md` (the file name is the role name):
+
+```markdown
+---
+description: writes story, quests and dialogue.   # shown to the router and in /team
+model: mistralai/mistral-5-nano
+temperature: 0.4                                    # default 0.2
+tools: [list_files, search_files, read_file, write_file]   # also run_in_podman, web_search, view_image, generate_image
+mcp_servers: []                                     # keys of MCP_SERVERS in crewforge/config.py
+max_tool_steps: 20                                  # default MAX_TOOL_STEPS
+aliases: [story, writer]                            # @story works too
+---
+You are a Narrative Designer...
+```
+
+A flow entry in a team file:
+
+```yaml
+flow:
+  narrative_designer:
+    outcomes:
+      STORY_READY: {to: [game_architect, coder], when: the story fits the game design}
+      QUESTIONS: {to: [game_designer, user], loop: design, when: you have open questions}
+    no_outcome: you only answered a question
+```
+
+Copy a preset to start a new team. All role and team files are validated at startup and on
+`/team reload`; every problem (unknown roles, tools or loops, typos in keys) is reported at once.
 
 ## Setup
 
@@ -41,15 +142,16 @@ Requirements: [uv](https://docs.astral.sh/uv/), Python 3.12, rootless [Podman](h
 ```bash
 uv sync
 echo 'OPENROUTER_API_KEY=sk-or-...' > .env
-uv run devteam          # or: uv run python app.py
+uv run crewforge          # or: uv run python app.py
 ```
 
 Chat history is stored per session name in `chat_history.sqlite`. At startup the saved sessions are listed
 (newest first, with last-used time, message count and first request); pick one by number, type a name to
 resume or start a session, or press Enter for the default. `d <number>` (or `delete <name>`) deletes a
 session after confirmation and compacts the database file.
-Talk to a role directly with `@designer`, `@architect`, `@coder`, `@reviewer` or `@security`
-(full role names work too).
+Talk to a role directly with `@<role>` or an alias from its front matter (e.g. `@architect`, `@reviewer`,
+`@security`, `@qa`); a shared alias picks the role on the current team. New sessions use the `TEAM`
+preset (default `app`); type `/team load game` to switch.
 Pasted multi-line text is sent as one message when you press Enter; Esc then Enter (or Alt+Enter) adds a
 new line while typing, and the up arrow recalls earlier messages. Keystrokes typed while the team is
 working are discarded before any y/N approval prompt, so they can't answer it by accident.
@@ -59,13 +161,33 @@ Ctrl+C stops the current run; Ctrl+C or Ctrl+D at the prompt quits.
 
 Agents work on `workspace/` through `list_files`, `search_files` (regex search returning `path:line: text`),
 `read_file`, `write_file` and `run_in_podman`. Everything an agent reads is sent to the LLM provider, so
-`read_file` and `search_files` refuse `.env*` (except `.env.example`), `*.pem` and `*.key` files.
+`read_file`, `search_files` and `view_image` refuse `.env*` (except `.env.example`), `*.pem` and `*.key`
+files. `read_file` also refuses images and other binary files.
+
+## Images
+
+- `view_image(paths)` shows workspace images (PNG, JPEG, WebP, GIF) to the role's model: one image, or up
+  to 8 side by side on a labeled sheet. Transparency shows as a checkerboard and small sprites are enlarged
+  with crisp pixels. It also returns exact facts the model can't judge by eye: size, transparency, color
+  count, content box and frames. The picture is sent as a user message after the tool result. Only the
+  role's latest 3 views keep their picture, to limit cost. Pictures are never stored in the chat history or
+  checkpoints. The role's model must accept image input (the Mistral 5 models do). SVGs must be rendered
+  to PNG first.
+- `generate_image(prompt, path, references=[...])` creates an image with `IMAGE_MODEL` through
+  OpenRouter's Images API and saves it as PNG/WebP. With references it edits the first image (e.g. "same
+  knight, blue armor") or matches the style of the others. It adapts to the model's supported settings
+  (transparent background, aspect ratio, reference count); small reference sprites are enlarged so the
+  model can see them. Results are about 1K pixels; the artist normalizes them to exact sizes with Pillow
+  in the sandbox.
+- `IMAGE_GEN=ask` (default) asks before each generation (it costs money; the prompt shows the path,
+  references and prompt); answer `a` to allow all for the CLI session. `on` allows, `off` removes the
+  tool. At most `IMAGE_GEN_MAX_PER_TURN` generations and `VIEW_IMAGE_MAX_PER_TURN` views per agent turn.
 
 ## Web search
 
-`designer`, `system_architect` and `cybersec` can call `web_search` for facts that may be newer than the
-model's training (current versions, CVEs, API deprecations). Results are marked as untrusted content and
-say which engine answered. The coder and reviewer have no web access.
+Roles with `web_search` in their `tools` (in the `app` team: `designer`, `system_architect` and
+`cybersec`) can search for facts that may be newer than the model's training (current versions, CVEs, API
+deprecations). Results are marked as untrusted content and say which engine answered.
 
 Engines:
 
@@ -108,7 +230,8 @@ All settings can be put in `.env` or exported.
 | --- | --- | --- |
 | `OPENROUTER_API_KEY` | (required) | OpenRouter API key. |
 | `SUPERVISOR_MODEL` | `mistralai/mistral-5-nano` | Router model. |
-| `<AGENT>_MODEL` | see `devteam/config.py` | Per-agent model, e.g. `DESIGNER_MODEL`, `CODER_MODEL`, `SYSTEM_ARCHITECT_MODEL`. |
+| `TEAM` | `app` | Team preset for new sessions (`teams/<TEAM>.yaml`). |
+| `<ROLE>_MODEL` | `model` in `roles/<role>.md` | Per-role model, e.g. `DESIGNER_MODEL`, `CODER_MODEL`, `GAME_ARTIST_MODEL`. |
 | `LLM_TIMEOUT_SEC` / `LLM_MAX_RETRIES` | `45` / `2` | Per LLM call. |
 | `SANDBOX_NETWORK` | `ask` | `off`: never; `ask`: prompt you per command; `on`: allow when requested. |
 | `WEB_SEARCH` | `ask` | `off`: no web search tool; `ask`: prompt you per search; `on`: allow. |
@@ -118,21 +241,30 @@ All settings can be put in `.env` or exported.
 | `SEARXNG_URL` / `SEARXNG_TIMEOUT_SEC` | `http://127.0.0.1:8888` / `10` | Local SearXNG instance. |
 | `SEARXNG_MANAGE` | `1` | Start SearXNG with the app and stop it on exit (only for a local `SEARXNG_URL`). |
 | `WEB_SEARCH_MODEL` | `mistralai/mistral-5-nano` | Model that runs the OpenRouter search and summarizes the results. |
+| `IMAGE_GEN` | `ask` | `off`: no `generate_image` tool; `ask`: prompt you per image; `on`: allow. |
+| `IMAGE_MODEL` | `bytedance-seed/seedream-5-0-flash` | OpenRouter image model ([list](https://openrouter.ai/models?output_modalities=image)); about $0.02 per image. |
+| `IMAGE_GEN_MAX_PER_TURN` / `VIEW_IMAGE_MAX_PER_TURN` | `4` / `8` | Image caps per agent turn. |
+| `IMAGE_TIMEOUT_SEC` | `180` | Per image generation request. |
+| `MCP_WRITES` | `ask` | MCP tools that may change something (commit, push, create PR): `off` removes them, `ask` prompts you per call, `on` allows. |
 | `PODMAN_IMAGE` | `python:3.12-slim` | Sandbox image (a prebuilt image with your test deps also works). |
 | `PODMAN_TIMEOUT_SEC` | `60` | Sandbox command timeout. |
 | `SANDBOX_USERNS` | `keep-id` | Podman user namespace; set empty for rootful Podman. |
 | `SANDBOX_VENV` | `/workspace/.sandbox-venv` | Persistent venv path in the container; empty disables it. |
-| `ENABLE_DESIGNER` | `1` | `0` removes the designer; new ideas and the architect's questions then go to the architect / you. |
-| `MAX_TURNS_PER_USER_MESSAGE` | `12` | Agent turns per user message. |
-| `MAX_REVISIONS` | `3` | Fix cycles before handing back to you. |
-| `MAX_DESIGN_ROUNDS` | `2` | Architect → designer round trips per message before the questions go to you. |
+| `MAX_TURNS_PER_USER_MESSAGE` | `12` | Agent turns per user message, for teams without `max_turns`. |
+| `MAX_<LOOP>_ROUNDS` | `loops` in the team file | Per-message cap of a flow loop, e.g. `MAX_REVISION_ROUNDS=5` (fix cycles), `MAX_DESIGN_ROUNDS=1`. |
 | `MAX_TOOL_STEPS` | `15` | Tool rounds per agent turn; the agent is warned 2 rounds before the end, then must summarize. |
-| `<AGENT>_MAX_TOOL_STEPS` | `MAX_TOOL_STEPS` | Per-role tool rounds, e.g. `CODER_MAX_TOOL_STEPS=25`. |
+| `<ROLE>_MAX_TOOL_STEPS` | `max_tool_steps` in the role file, else `MAX_TOOL_STEPS` | Per-role tool rounds, e.g. `CODER_MAX_TOOL_STEPS=25`. |
 | `MAX_CONTEXT_TOKENS` | `24000` | Approximate history budget sent to each agent. |
-| `WORKSPACE_DIR`, `SKILLS_DIR`, `CHAT_DB_PATH` | project folders | Paths. |
+| `WORKSPACE_DIR`, `ROLES_DIR`, `TEAMS_DIR`, `CHAT_DB_PATH` | project folders | Paths. |
 | `VERBOSE` | `0` | `1` shows routing reasons and tool results. |
 
-MCP servers are configured in `MCP_SERVERS` in `devteam/config.py` and assigned to agents via `mcp_servers`.
+MCP servers are configured in `MCP_SERVERS` in `crewforge/config.py` and assigned to roles via `mcp_servers`
+in their front matter. The presets use two keys: `domain_knowledge` (`system_architect`, `devops_architect`)
+and `git` (`release_manager`). A role whose server is not configured works without those tools and says
+so. MCP tools that may change something need approval (`MCP_WRITES`): a tool counts as read-only when the
+server marks it `readOnlyHint`, or, without annotations, when its name has a read word (`get`, `list`,
+`status`, `log`, `diff`, ...) and no write word (`commit`, `push`, `create`, ...); everything else is a
+write.
 
 ## Development
 
@@ -141,6 +273,7 @@ uv run pytest
 uv run ruff check .
 ```
 
-Code layout in `devteam/`: `config.py` (settings, agents), `tools.py` (workspace tools, sandbox),
-`context.py` (per-agent history), `agents.py`, `supervisor.py`, `graph.py`, `cli.py`.
-Agent prompts are in `skills/`.
+Code layout in `crewforge/`: `config.py` (settings), `team.py` (role/team loading, validation, flow
+helpers), `tools.py` (workspace tools, sandbox, web search), `images.py` (`view_image`, `generate_image`),
+`workspace.py` (path and secret-file checks), `context.py` (per-agent history), `agents.py`,
+`supervisor.py` (flow routing), `graph.py`, `cli.py`. Roles are in `roles/`, team presets in `teams/`.

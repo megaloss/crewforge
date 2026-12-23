@@ -1,0 +1,72 @@
+# The original app-dev team (default preset, TEAM=app).
+#
+# Flow: designer -> system_architect -> coder -> code_reviewer -> cybersec -> you, with fix loops.
+# Targets may be a list: the first role on the team wins, so firing a role reroutes around it.
+# `user` (or no listed role on the team) hands control back to you.
+description: App development - product design, architecture, code, code review and security review.
+purpose: an app-dev team
+
+# New ideas start at the first of these that is on the team.
+entry: [designer, system_architect]
+roles: [designer, system_architect, coder, code_reviewer, cybersec]
+optional: []
+
+# Round trips per user message; override with MAX_<LOOP>_ROUNDS, e.g. MAX_REVISION_ROUNDS=5.
+loops:
+  revision: 3
+  design: 2
+
+router_hints:
+  system_architect: For a purely technical design question
+  coder: For a small, clear code change or bug fix
+
+flow:
+  designer:
+    outcomes:
+      SPEC_READY:
+        to: system_architect
+        when: the product spec is complete
+    no_outcome: key product details are missing and you asked the user
+
+  system_architect:
+    outcomes:
+      READY:
+        to: coder
+        when: the design is complete and ready to implement
+      QUESTIONS:
+        to: [designer, user]
+        loop: design
+        when: you have open questions or push-back
+    no_outcome: you only answered a question
+
+  coder:
+    files_written: code_reviewer
+
+  code_reviewer:
+    outcomes:
+      PASS:
+        to: cybersec
+        when: the code is good to go
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: there are bugs, edge cases, or security flaws the coder must fix
+      FIX_ARCH:
+        to: system_architect
+        loop: revision
+        when: the design itself is flawed and must return to the architect
+    default: cybersec
+
+  cybersec:
+    outcomes:
+      PASS:
+        to: user
+        when: there are no real security issues
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: there are security flaws or bugs the coder must fix
+      FIX_ARCH:
+        to: system_architect
+        loop: revision
+        when: the design itself is insecure and must return to the architect

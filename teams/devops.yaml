@@ -1,0 +1,65 @@
+# DevOps / platform team. Start a session with it via `/team load devops` (or TEAM=devops).
+#
+# Flow: devops_architect -> k8s_engineer -> cybersec -> tech_writer -> release_manager -> you,
+#       with fix loops back to the engineer or architect.
+# MCP: devops_architect reads standards from the `domain_knowledge` MCP server and release_manager
+# uses the `git` MCP server; configure both in MCP_SERVERS (crewforge/config.py). MCP write actions
+# (commit, push, tag, PR) follow MCP_WRITES (default: ask).
+description: DevOps / platform - architecture from domain knowledge, Kubernetes manifests, security review, docs and git releases.
+purpose: a DevOps team running and changing the organization's platform
+
+entry: [devops_architect]
+roles: [devops_architect, k8s_engineer, cybersec, tech_writer, release_manager]
+optional: []
+
+loops:
+  revision: 3
+  design: 2
+
+router_hints:
+  devops_architect: For a new platform, infrastructure or deployment change, or a design question
+  k8s_engineer: For a small, clear manifest, Dockerfile or pipeline fix
+  cybersec: For a security review of the infrastructure
+  tech_writer: For documentation or runbook changes only
+  release_manager: To commit, branch, tag, open a pull request or publish a release
+
+flow:
+  devops_architect:
+    outcomes:
+      READY:
+        to: k8s_engineer
+        when: the design is complete and grounded in the organization's standards
+    no_outcome: you have open questions or only answered a question
+
+  k8s_engineer:
+    outcomes:
+      QUESTIONS:
+        to: [devops_architect, user]
+        loop: design
+        when: the design is missing something you need to continue
+    files_written: [cybersec, tech_writer, release_manager]
+    no_outcome: you wrote and validated the files, or only answered a question
+
+  cybersec:
+    outcomes:
+      PASS:
+        to: [tech_writer, release_manager]
+        when: there are no real security issues
+      FIX_ENGINEER:
+        to: k8s_engineer
+        loop: revision
+        when: manifests or config have security flaws the k8s engineer must fix
+      FIX_ARCH:
+        to: devops_architect
+        loop: revision
+        when: the design itself is insecure and must return to the architect
+
+  tech_writer:
+    files_written: release_manager
+
+  release_manager:
+    outcomes:
+      BLOCKED:
+        to: user
+        when: the release cannot go ahead (dirty state, secrets in the change, denied write actions)
+    no_outcome: you finished, or only answered a question

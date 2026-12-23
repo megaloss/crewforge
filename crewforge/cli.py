@@ -20,12 +20,25 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 
-from .config import AGENTS, FINISH, settings
+from .config import FINISH, settings
 from .graph import build_app
 from .llm import LLMFactory, make_openrouter_llm
 from .searxng import searxng_service
+from .team import (
+    NAME_RE,
+    TeamConfigError,
+    TeamPreset,
+    active_roster,
+    catalog,
+    current_team,
+    describe_flow,
+    flow_mermaid,
+    load_team,
+    reload_catalog,
+    save_team,
+)
 
-log = logging.getLogger("devteam")
+log = logging.getLogger("crewforge")
 DEFAULT_THREAD = "vibecoder-session-1"
 MAX_LISTED_SESSIONS = 20
 
@@ -80,20 +93,28 @@ def _describe_tool_call(call: dict) -> str:
     if call["name"] == "search_files":
         where = args.get("path") or "."
         return f"search_files({_short(args.get('pattern', ''), 60)!r} in {where})"
+    if call["name"] == "view_image":
+        return f"view_image({_short(', '.join(args.get('paths') or []))})"
     key = next((k for k in ("path", "command", "query") if k in args), None)
     detail = _short(args[key]) if key else ""
     suffix = " [network]" if call["name"] == "run_in_podman" and args.get("network") else ""
     return f"{call['name']}({detail}){suffix}"
 
 
+class TeamCommandError(Exception):
+    pass
+
+
 class ChatSession:
-    def __init__(self, app, thread_id: str, stack: AsyncExitStack):
+    def __init__(
+        self, app, thread_id: str, stack: AsyncExitStack, checkpointer=None,
+        llm_factory: LLMFactory = make_openrouter_llm,
+    ):
         self.app = app
         self.stack = stack
-        self.config = {
-            "configurable": {"thread_id": thread_id},
-            "recursion_limit": settings.recursion_limit,
-        }
+        self.checkpointer = checkpointer
+        self.llm_factory = llm_factory
+        self.config = {"configurable": {"thread_id": thread_id}}
 
     @classmethod
     async def open(cls, thread_id: str, llm_factory: LLMFactory = make_openrouter_llm) -> "ChatSession":
@@ -107,7 +128,7 @@ class ChatSession:
         except BaseException:
             await stack.aclose()
             raise
-        return cls(app, thread_id, stack)
+        return cls(app, thread_id, stack, checkpointer, llm_factory)
 
     async def close(self) -> None:
         await self.stack.aclose()
@@ -118,20 +139,114 @@ class ChatSession:
         return len(messages), list(snapshot.interrupts)
 
     async def send(self, text: str) -> list[Interrupt]:
-        payload = {
-            "messages": [HumanMessage(content=text)],
-            "turn_count": 0,
-            "revision_count": 0,
-            "design_rounds": 0,
-        }
+        payload = {"messages": [HumanMessage(content=text)], "turn_count": 0, "loop_counts": {}}
         return await self._run(payload)
 
     async def resume(self, answers: dict[str, Any]) -> list[Interrupt]:
         return await self._run(Command(resume=answers))
 
+    # -- team management: the team name and roster live in this session's graph state --------------
+    async def _team_values(self) -> tuple[dict, TeamPreset, list[str]]:
+        snapshot = await self.app.aget_state(self.config)
+        values = snapshot.values or {}
+        team = current_team(values)
+        return values, team, active_roster(values, team)
+
+    async def team_status(self) -> tuple[TeamPreset, list[str]]:
+        _, team, roster = await self._team_values()
+        return team, roster
+
+    async def _update_team(self, values: dict) -> None:
+        _, pending = await self.status()
+        if pending:
+            raise TeamCommandError("A run is waiting for your approval; send a message to answer it first.")
+        # Written as the supervisor finishing, so the graph stays idle until the next message.
+        await self.app.aupdate_state(self.config, {**values, "next_agent": FINISH}, as_node="supervisor")
+
+    @staticmethod
+    def _ordered(team: TeamPreset, roster: list[str]) -> list[str]:
+        order = {name: i for i, name in enumerate(team.members)}
+        return sorted(roster, key=lambda r: order.get(r, len(order)))
+
+    async def hire(self, name: str) -> str:
+        _, team, roster = await self._team_values()
+        role = catalog().resolve_role(name, among=team.members)
+        if role is None:
+            raise TeamCommandError(f"No role {name!r}. Roles: {', '.join(catalog().roles)}.")
+        if role in roster:
+            return f"{role} is already on the team."
+        await self._update_team({"team": team.name, "roster": self._ordered(team, [*roster, role])})
+        if role in team.flow:
+            return f"Hired {role}."
+        return (
+            f"Hired {role}. Team '{team.name}' has no flow for it: it answers when addressed, "
+            "then hands back to you."
+        )
+
+    async def fire(self, name: str) -> str:
+        values, team, roster = await self._team_values()
+        role = catalog().resolve_role(name, among=roster)
+        if role not in roster:
+            raise TeamCommandError(f"{role or name} is not on the team.")
+        if len(roster) == 1:
+            raise TeamCommandError(f"{role} is the last member; hire someone else first.")
+        update = {"team": team.name, "roster": [r for r in roster if r != role]}
+        if values.get("unfinished_agent") == role:
+            update["unfinished_agent"] = ""
+        await self._update_team(update)
+        return f"Fired {role}. Its routes now go to the next role in each fallback list, or to you."
+
+    async def load_team(self, name: str) -> str:
+        preset = catalog().teams.get(name)
+        if preset is None:
+            raise TeamCommandError(f"No team preset {name!r}. Presets: {', '.join(catalog().teams)}.")
+        await self._update_team(
+            {"team": name, "roster": list(preset.roles), "loop_counts": {}, "unfinished_agent": ""}
+        )
+        return f"Switched to team '{name}': {', '.join(preset.roles)}."
+
+    async def save_team(self, name: str) -> str:
+        if not NAME_RE.match(name):
+            raise TeamCommandError("Preset names must be lowercase snake_case, e.g. my_game.")
+        path = settings.teams_dir / f"{name}.yaml"
+        if path.exists() or name in catalog().teams:
+            raise TeamCommandError(f"Preset {name!r} already exists ({path}).")
+        _, team, roster = await self._team_values()
+        preset = team.model_copy(
+            update={"roles": roster, "optional": [r for r in team.members if r not in roster]}
+        )
+        save_team(preset, path)
+        catalog().teams[name] = load_team(path)
+        await self._update_team({"team": name, "roster": roster})
+        return f"Saved {path}; this session now uses team '{name}'."
+
+    async def reload(self) -> str:
+        """Re-read roles/ and teams/ and rebuild the graph, keeping the chat history."""
+        cat = reload_catalog()
+        self.app = await build_app(self.checkpointer, self.llm_factory)
+        return f"Reloaded {len(cat.roles)} roles and {len(cat.teams)} team presets."
+
+    async def describe_team(self) -> str:
+        _, team, roster = await self._team_values()
+        roles = catalog().roles
+
+        def rows(names: list[str]) -> list[str]:
+            return [f"    {n:<18} {_short(roles[n].description, 90)}" for n in names]
+
+        optional = [r for r in team.members if r not in roster and r in roles]
+        others = [r for r in roles if r not in roster and r not in optional]
+        lines = [f"Team '{team.name}': {team.description}", "  On the team:", *rows(roster)]
+        if optional:
+            lines += ["  Optional for this team (/hire <role>):", *rows(optional)]
+        if others:
+            lines += ["  Other roles (/hire <role>; no flow in this team):", *rows(others)]
+        return "\n".join(lines)
+
     async def _run(self, payload) -> list[Interrupt]:
+        team, _ = await self.team_status()
+        config = {**self.config, "recursion_limit": team.recursion_limit}
         async for namespace, update in self.app.astream(
-            payload, self.config, stream_mode="updates", subgraphs=True
+            payload, config, stream_mode="updates", subgraphs=True
         ):
             if namespace:
                 self._print_agent_activity(namespace[0].split(":")[0], update)
@@ -155,8 +270,8 @@ class ChatSession:
         if target == FINISH:
             print(f"  ■ {reason}")
             return
-        rev = output.get("revision_count")
-        suffix = f" (rev {rev})" if rev else ""
+        loop = output.get("route_loop")
+        suffix = f" ({loop})" if loop else ""
         print(f"  → {target}{suffix}" + (f": {reason}" if settings.verbose else ""))
 
     @staticmethod
@@ -175,9 +290,12 @@ class ChatSession:
 APPROVAL_PROMPTS = {
     "network_approval": "wants NETWORK access in the sandbox for:",
     "web_search_approval": "wants to search the web for:",
+    "image_approval": "wants to generate an image (costs money):",
+    "mcp_write_approval": "wants to run a WRITE action via MCP:",
 }
 # Request types the user allowed for the rest of this CLI session with 'a'.
 ALWAYS_ALLOWED: set[str] = set()
+SESSION_ALLOWABLE = {"web_search_approval", "image_approval"}
 
 
 def _ask_one(agent: str, request: dict, ask: Callable[[str], str]) -> bool:
@@ -188,10 +306,10 @@ def _ask_one(agent: str, request: dict, ask: Callable[[str], str]) -> bool:
         return True
     print(f"\n  ⚠ {title}\n      {request.get('detail')}")
     # Network access stays a per-command decision; searches can be allowed for the session.
-    choices = "[y/N/a=allow all for this session]" if kind == "web_search_approval" else "[y/N]"
+    choices = "[y/N/a=allow all for this session]" if kind in SESSION_ALLOWABLE else "[y/N]"
     flush_typeahead()
     answer = ask(f"  Allow? {choices}: ").strip().lower()
-    if answer in {"a", "all", "always"} and kind == "web_search_approval":
+    if answer in {"a", "all", "always"} and kind in SESSION_ALLOWABLE:
         ALWAYS_ALLOWED.add(kind)
         return True
     return answer in {"y", "yes"}
@@ -211,6 +329,63 @@ def ask_approval(item: Interrupt, ask: Callable[[str], str] = input) -> Any:
             print()
             break
     return answers
+
+
+TEAM_HELP = """Team commands:
+  /team                 show this session's team, optional roles and other roles you can hire
+  /team list            list team presets
+  /team load <preset>   switch this session to a preset (resets the roster)
+  /team save <name>     save the current roster as a new preset (teams/<name>.yaml)
+  /team reload          re-read roles/ and teams/ after editing them
+  /hire <role> ...      add roles to this session's team (names or aliases)
+  /fire <role> ...      remove roles from this session's team
+  /flow [mermaid]       show how work flows between the active roles
+  /help                 this help"""
+COMMANDS = {"team", "hire", "fire", "flow", "help"}
+
+
+def is_command(text: str) -> bool:
+    """Only known commands, so a message like '/etc/hosts is wrong' still goes to the team."""
+    words = text[1:].split(maxsplit=1) if text.startswith("/") else []
+    return bool(words) and words[0].lower() in COMMANDS
+
+
+def _list_presets(current: str) -> str:
+    lines = ["Team presets:"]
+    for name, preset in catalog().teams.items():
+        mark = "*" if name == current else " "
+        lines.append(f"  {mark} {name:<12} {_short(preset.description, 90)}")
+    return "\n".join(lines)
+
+
+async def run_command(session: ChatSession, text: str) -> str:
+    """Run a /command and return what to print."""
+    cmd, *args = text[1:].split()
+    cmd = cmd.lower()
+    sub = args[0].lower() if args else ""
+    try:
+        if cmd == "help":
+            return TEAM_HELP
+        if cmd == "team":
+            if not args:
+                return await session.describe_team()
+            if sub == "list":
+                return _list_presets((await session.team_status())[0].name)
+            if sub in {"load", "use"} and len(args) == 2:
+                return await session.load_team(args[1])
+            if sub == "save" and len(args) == 2:
+                return await session.save_team(args[1])
+            if sub == "reload":
+                return await session.reload()
+        if cmd in {"hire", "fire"} and args:
+            action = session.hire if cmd == "hire" else session.fire
+            return "\n".join([await action(name) for name in args])
+        if cmd == "flow":
+            team, roster = await session.team_status()
+            return flow_mermaid(team, roster) if sub == "mermaid" else describe_flow(team, roster)
+    except (TeamCommandError, TeamConfigError) as exc:
+        return str(exc)
+    return f"Usage error. {TEAM_HELP}"
 
 
 def _drive(runner: asyncio.Runner, session: ChatSession, first_step) -> None:
@@ -412,8 +587,12 @@ def _run_chat() -> int:
                 print("A previous run is waiting for your approval.")
                 _drive(runner, session, session.resume({i.id: ask_approval(i) for i in pending}))
 
-            mentions = ", ".join(f"@{name}" for name in AGENTS)
-            print(f"App-Dev Team ready. Address a role with {mentions}. Type 'exit' to quit.")
+            team, roster = runner.run(session.team_status())
+            mentions = ", ".join(f"@{name}" for name in roster)
+            print(f"CrewForge: team '{team.name}' ready. Address a role with {mentions}.")
+            others = [name for name in catalog().teams if name != team.name]
+            hint = f" Other presets: {', '.join(others)} (/team load <preset>)." if others else ""
+            print(f"/help shows team commands (hire, fire, flow).{hint} Type 'exit' to quit.")
             if sys.stdin.isatty():
                 print("Pasted text stays one message; Esc then Enter (or Alt+Enter) adds a new line.\n")
             reader = MessageReader()
@@ -425,7 +604,15 @@ def _run_chat() -> int:
                     break
                 if user_input.lower() in {"exit", "quit"}:
                     break
-                if user_input:
+                if is_command(user_input):
+                    try:
+                        print(runner.run(run_command(session, user_input)) + "\n")
+                    except KeyboardInterrupt:
+                        print()
+                    except Exception as exc:
+                        log.debug("Command failed", exc_info=True)
+                        print(f"  [error] {type(exc).__name__}: {exc}\n")
+                elif user_input:
                     _drive(runner, session, session.send(user_input))
         finally:
             runner.run(session.close())

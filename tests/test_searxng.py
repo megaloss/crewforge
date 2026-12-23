@@ -3,8 +3,8 @@ import subprocess
 
 import pytest
 
-from devteam import searxng
-from devteam.searxng import SearxngService
+from crewforge import searxng
+from crewforge.searxng import SearxngService
 
 REAL_POPEN = subprocess.Popen
 

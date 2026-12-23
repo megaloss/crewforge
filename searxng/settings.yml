@@ -1,8 +1,8 @@
-# Minimal SearXNG config for the devteam web_search tool (started by scripts/searxng.sh).
+# Minimal SearXNG config for the crewforge web_search tool (started by scripts/searxng.sh).
 use_default_settings: true
 
 general:
-  instance_name: devteam-search
+  instance_name: crewforge-search
 
 server:
   # Overridden at runtime by the SEARXNG_SECRET env var.

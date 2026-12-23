@@ -1,0 +1,131 @@
+# Offline single-player game team. Start a session with it via `/team load game_offline`.
+#
+# Flow: game_designer -> engine_architect -> [game_artist <-> art_reviewer] -> coder -> code_reviewer
+#       -> playtester -> you, with fix loops back to the coder, architect, artist or designer.
+# Optional content roles (/hire): level_designer, sound_designer, narrative_designer; game_release
+# packages builds. No security role: the game runs offline.
+description: Offline single-player game - game design, engine architecture, 2D art with review, code, review and playtesting; optional levels, sound, story and release.
+purpose: a game-dev team building an offline single-player game
+
+entry: [game_designer, engine_architect]
+roles: [game_designer, engine_architect, game_artist, art_reviewer, coder, code_reviewer, playtester]
+optional: [level_designer, sound_designer, narrative_designer, game_release]
+
+loops:
+  revision: 3
+  design: 2
+  art: 2
+max_turns: 18
+
+router_hints:
+  engine_architect: For a purely technical question (engine, game loop, save system, packaging)
+  coder: For a small, clear code change or bug fix
+  game_artist: For new or changed sprites, tiles, icons or UI art
+  art_reviewer: To review or critique existing art assets
+  level_designer: For new or changed levels, encounters or difficulty
+  sound_designer: For sound effects or music
+  narrative_designer: For story, characters, quests or dialogue
+  playtester: To test or playtest the current build
+  game_release: To build, package or ship the game
+
+flow:
+  game_designer:
+    outcomes:
+      SPEC_READY:
+        to: engine_architect
+        when: the game design is complete enough to build the next playable
+    no_outcome: key design details are missing and you asked the user
+
+  engine_architect:
+    outcomes:
+      READY:
+        to: coder
+        when: the design is complete and needs no new or changed art
+      ART_NEEDED:
+        to: [game_artist, coder]
+        when: the design is complete and new or changed art assets must be made first
+      QUESTIONS:
+        to: [game_designer, user]
+        loop: design
+        when: you have open questions or push-back
+    no_outcome: you only answered a question
+
+  game_artist:
+    outcomes:
+      ASSETS_READY:
+        to: [art_reviewer, coder]
+        when: the assets are written, checked with view_image and listed in the manifest
+      QUESTIONS:
+        to: [game_designer, user]
+        loop: design
+        when: the art direction is unclear and you have questions
+    no_outcome: you only answered a question
+
+  art_reviewer:
+    outcomes:
+      PASS:
+        to: coder
+        when: the assets are good enough to build with
+      FIX_ART:
+        to: game_artist
+        loop: art
+        when: assets need changes (list each asset path with a concrete fix)
+    no_outcome: you only answered a question
+
+  coder:
+    files_written: [code_reviewer, playtester]
+
+  code_reviewer:
+    outcomes:
+      PASS:
+        to: playtester
+        when: the code is good to go
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: there are bugs or edge cases the coder must fix
+      FIX_ARCH:
+        to: engine_architect
+        loop: revision
+        when: the design itself is flawed and must return to the architect
+    default: playtester
+
+  playtester:
+    outcomes:
+      PASS:
+        to: user
+        when: the build plays as designed
+      FIX_CODER:
+        to: coder
+        loop: revision
+        when: you found bugs, crashes or softlocks the coder must fix
+      FIX_ART:
+        to: [game_artist, coder]
+        loop: revision
+        when: assets are missing, broken or do not match the style guide
+      FIX_LEVEL:
+        to: [level_designer, game_designer, user]
+        loop: revision
+        when: a level is unfinishable, unfair or breaks the difficulty curve
+      FIX_DESIGN:
+        to: [game_designer, user]
+        loop: revision
+        when: the design itself has a problem (balance, unclear or conflicting rules)
+
+  level_designer:
+    files_written: [playtester]
+    no_outcome: you wrote and checked the levels, or only answered a question
+
+  sound_designer:
+    files_written: [coder]
+
+  narrative_designer:
+    files_written: [coder]
+
+  game_release:
+    outcomes:
+      BLOCKED:
+        to: [coder, user]
+        loop: revision
+        when: the build fails or the smoke test finds a bug the coder must fix
+    no_outcome: the build is ready or you only answered a question

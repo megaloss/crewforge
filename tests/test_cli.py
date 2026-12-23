@@ -1,9 +1,11 @@
 import asyncio
+import shutil
 
 import pytest
 from langchain_core.messages import AIMessage
 
-from devteam.cli import (
+from crewforge import team as team_module
+from crewforge.cli import (
     DEFAULT_THREAD,
     ChatSession,
     MessageReader,
@@ -11,8 +13,11 @@ from devteam.cli import (
     SessionInfo,
     choose_session,
     delete_session,
+    is_command,
     list_sessions,
+    run_command,
 )
+from crewforge.team import catalog
 
 
 def _create_sessions(factory, db_path, threads: list[tuple[str, str]]) -> list[SessionInfo]:
@@ -95,3 +100,49 @@ def test_message_reader_keeps_multiline_input_together(keys, expected):
         pipe.send_text(keys)
         reader = MessageReader(prompt_input=pipe, prompt_output=DummyOutput())
         assert asyncio.run(reader.read("YOU: ")) == expected
+
+
+def test_team_commands_are_per_session_and_persist(scripted, isolated_settings, monkeypatch, tmp_path):
+    shutil.copytree(isolated_settings.teams_dir, tmp_path / "teams")
+    monkeypatch.setattr(isolated_settings, "teams_dir", tmp_path / "teams")
+    # Saving and reloading replace the shared catalog; restore it for other tests.
+    monkeypatch.setattr(team_module, "_catalog", catalog())
+    monkeypatch.setattr(catalog(), "teams", dict(catalog().teams))
+    factory, model = scripted({
+        "game_architect": [AIMessage("Server-authoritative.\nOUTCOME: ART_NEEDED")],
+        "coder": [AIMessage("Nothing to write yet.")],
+    })
+    assert is_command("/team load game") and not is_command("/etc/hosts is wrong")
+
+    async def go():
+        session = await ChatSession.open("game-1", llm_factory=factory)
+        try:
+            out = [await run_command(session, "/team load game")]
+            out.append(await run_command(session, "/fire artist"))
+            out.append(await run_command(session, "/hire devops nobody"))
+            out.append(await run_command(session, "/flow"))
+            await session.send("@architect plan the netcode")
+            out.append(await run_command(session, "/team save my_game"))
+            out.append(await run_command(session, "/team reload"))
+            state = (await session.app.aget_state(session.config)).values
+        finally:
+            await session.close()
+        reopened = await ChatSession.open("game-1", llm_factory=factory)
+        other = await ChatSession.open("app-1", llm_factory=factory)
+        try:
+            return out, state, await reopened.team_status(), await other.team_status()
+        finally:
+            await reopened.close()
+            await other.close()
+
+    out, state, (team, roster), (other_team, _) = asyncio.run(go())
+
+    assert out[0].startswith("Switched to team 'game'")
+    assert out[1].startswith("Fired game_artist")
+    assert out[2] == "No role 'nobody'. Roles: " + ", ".join(catalog().roles) + "."
+    assert "ART_NEEDED → coder" in out[3]
+    # Without the artist, ART_NEEDED goes straight to the coder.
+    assert [m.name for m in state["messages"][1:]] == ["game_architect", "coder"]
+    assert (tmp_path / "teams/my_game.yaml").exists() and "Reloaded" in out[5]
+    assert team.name == "my_game" and "game_artist" not in roster and "devops" in roster
+    assert other_team.name == "app"

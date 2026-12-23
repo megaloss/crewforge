@@ -27,6 +27,6 @@ def make_openrouter_llm(model: str, temperature: float = 0.2) -> BaseChatModel:
         max_retries=settings.llm_max_retries,
         default_headers={
             "HTTP-Referer": "http://localhost:3000",
-            "X-Title": "App Dev Multi-Agent Chat",
+            "X-Title": "CrewForge",
         },
     )
