@@ -12,6 +12,7 @@ from crewforge.approvals import approval_requests, refusal
 from crewforge.config import RemoteTarget, parse_remote_targets
 from crewforge.graph import tools_for_agent
 from crewforge.remote import build_rsync_cmd, build_ssh_cmd, redact, remote_exec, secret_risk
+from crewforge.team import catalog
 from crewforge.workspace import workspace_root
 
 STAGING = RemoteTarget("staging", "deploy@10.0.0.5", "/srv/app")
@@ -158,3 +159,16 @@ def test_remote_tools_need_targets_and_list_them(isolated_settings, monkeypatch)
     assert "Configured targets" not in remote_exec.description
     monkeypatch.setattr(isolated_settings, "remote_exec", "off")
     assert "remote_exec" not in [t.name for t in tools_for_agent("deployer", {})]
+
+
+def test_only_the_deployer_reaches_servers_and_never_from_a_flow():
+    cat = catalog()
+    with_remote = {name for name, role in cat.roles.items() if set(role.local_tools) & remote.REMOTE_TOOLS}
+    assert with_remote == {"deployer"}
+    for team in cat.teams.values():
+        targets = {
+            t for flow in team.flow.values()
+            for group in [*(o.to for o in flow.outcomes.values()), flow.files_written or [], flow.default]
+            for t in group
+        }
+        assert "deployer" not in team.flow and "deployer" not in targets, team.name

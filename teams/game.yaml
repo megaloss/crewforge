@@ -8,8 +8,9 @@ purpose: a game-dev team building an online multiplayer game
 
 entry: [game_designer, game_architect]
 roles: [game_designer, game_architect, game_artist, art_reviewer, coder, code_reviewer, game_security, playtester]
-# Off by default; `/hire devops` when the servers need packaging or deployment.
-optional: [devops]
+# Off by default; `/hire devops` when the servers need packaging or deployment, and `/hire deployer`
+# (no flow entry; call it with @ship) to deploy them to a server.
+optional: [devops, deployer]
 
 loops:
   revision: 3

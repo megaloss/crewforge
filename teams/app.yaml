@@ -9,7 +9,8 @@ purpose: an app-dev team
 # New ideas start at the first of these that is on the team.
 entry: [designer, system_architect]
 roles: [designer, system_architect, coder, code_reviewer, cybersec]
-optional: []
+# No flow entry: `/hire deployer` and call it (@ship) when the work is ready to deploy.
+optional: [deployer]
 
 # Round trips per user message; override with MAX_<LOOP>_ROUNDS, e.g. MAX_REVISION_ROUNDS=5.
 loops:

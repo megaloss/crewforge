@@ -10,7 +10,8 @@ purpose: a DevOps team running and changing the organization's platform
 
 entry: [devops_architect]
 roles: [devops_architect, k8s_engineer, cybersec, tech_writer, release_manager]
-optional: []
+# No flow entry: `/hire deployer` and call it (@ship) to apply a release through an admin host.
+optional: [deployer]
 
 loops:
   revision: 3

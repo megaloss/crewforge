@@ -51,7 +51,8 @@ you
 edited sprites, asset manifest; only on `ART_NEEDED`) ⇄ `art_reviewer` (looks at the art, sends `FIX_ART`
 requests back, at most `art` loop rounds) → `coder` → `code_reviewer` → `game_security` (cheating, server
 authority, rate limits) → `playtester` (headless bots and simulated clients). `devops` (packaging and
-deployment) is optional: `/hire devops`. Playtest failures loop back to the coder, artist or designer.
+deployment) is optional: `/hire devops`; so is `deployer` (see below). Playtest failures loop back to the
+coder, artist or designer.
 The game team allows 18 agent turns per message (`max_turns`).
 
 `game_offline` (offline single-player): `game_designer` → `engine_architect` (game loop, scenes, data-driven
@@ -66,6 +67,11 @@ itch.io packages). Playtest failures loop back to the coder, artist, level desig
 offline with kustomize/helm/kubeconform) → `cybersec` (includes infrastructure checks) → `tech_writer`
 (README, runbooks, ADRs, CHANGELOG) → `release_manager` (branches, Conventional Commits, tags and pull
 requests through the `git` MCP server). Security findings loop back to the engineer or architect.
+Optional: `deployer` applies a release through an admin host (dry run first, then apply and rollout checks).
+
+`app`, `game` and `devops` list `deployer` as optional. It has no flow entry, so it never runs as part of
+a pipeline: `/hire deployer` and call it with `@ship` when the work is ready (see
+[Remote deploy](#remote-deploy)).
 
 ### How the flow works
 
@@ -215,11 +221,13 @@ Limits:
 
 ## External consultant
 
-Roles with `consult_external` in their `tools` (in the `app` team: `system_architect`, `coder` and
-`code_reviewer`) can ask a stronger external coding agent CLI for advice when they are stuck. The tool
-runs `EXTERNAL_AGENT_CMD` on the host with the role's prompt, in the `workspace/` directory, and returns
-its answer as an untrusted tool result. The default is [Antigravity CLI](https://antigravity.google/docs/cli/headless)
-in headless mode:
+Roles with `consult_external` in their `tools` can ask a stronger external coding agent CLI for advice
+when they are stuck. In the presets these are the architects (`system_architect`, `game_architect`,
+`engine_architect`, `devops_architect`), `coder`, `code_reviewer`, the security roles (`cybersec`,
+`game_security`), `k8s_engineer`, `devops` and `playtester`; each prompt says when to use it. Creative,
+art and docs roles don't have it. The tool runs `EXTERNAL_AGENT_CMD` on the host with the role's prompt,
+in the `workspace/` directory, and returns its answer as an untrusted tool result. The default is
+[Antigravity CLI](https://antigravity.google/docs/cli/headless) in headless mode:
 
 ```bash
 agy --mode plan --output-format json --print-timeout 5m -p "<prompt>"
@@ -237,16 +245,71 @@ agy --mode plan --output-format json --print-timeout 5m -p "<prompt>"
   what it tried, the question).
 - Other CLIs work too: the prompt is appended as the last argument, or put where `{prompt}` appears.
   JSON answers with `response` (Antigravity) or `result` (Claude Code `--output-format json`) are
-  unwrapped; anything else is used as plain text. Examples: `claude -p --output-format json`,
-  `codex exec`.
+  unwrapped; anything else is used as plain text. See the setup example below for Claude Code and
+  Codex.
 - `EXTERNAL_AGENT=ask` (default) asks before each call and shows the full prompt; answer `a` to allow
   all for the CLI session. At most `EXTERNAL_AGENT_MAX_PER_TURN` calls per agent turn; each is stopped
   (with everything it started) after `EXTERNAL_AGENT_TIMEOUT_SEC` or on Ctrl+C.
 
+### Setup example
+
+1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/headless) and log in once
+   interactively, then check that headless mode works from the workspace:
+
+   ```bash
+   agy                      # interactive: sign in, then quit
+   cd workspace
+   agy --mode plan --output-format json -p "List the top-level files." | jq -r .response
+   ```
+
+2. Optional: configure it in `.env`. Without these lines the defaults below apply; quote values that
+   contain spaces.
+
+   ```dotenv
+   EXTERNAL_AGENT=ask                  # ask (default) | on | off
+   # Default command; e.g. add --model to pin a model (list them with `agy models`).
+   EXTERNAL_AGENT_CMD="agy --mode plan --model gemini-4-hydrogen-medium --output-format json --print-timeout 5m -p"
+   EXTERNAL_AGENT_TIMEOUT_SEC=360      # keep it above --print-timeout
+   EXTERNAL_AGENT_MAX_PER_TURN=2
+   ```
+
+   Other agent CLIs, each limited to reading (the prompt is appended as the last argument, or goes
+   where `{prompt}` is):
+
+   ```dotenv
+   # Claude Code: only read tools are pre-approved; in -p mode everything else is denied.
+   EXTERNAL_AGENT_CMD="claude -p {prompt} --output-format json --allowedTools Read,Grep,Glob"
+   # Codex CLI in its read-only sandbox.
+   EXTERNAL_AGENT_CMD="codex exec --sandbox read-only"
+   ```
+
+3. Optional, for extra safety: deny risky actions in `~/.gemini/antigravity-cli/settings.json`
+   ([rule syntax](https://antigravity.google/docs/permissions?tab=cli)):
+
+   ```json
+   {
+     "permissions": {
+       "deny": ["command(sudo)", "command(rm -rf)", "command(git push)"]
+     }
+   }
+   ```
+
+4. Use it. Roles call it on their own when stuck; you can also ask for it:
+
+   ```text
+   you: @arch we need lag compensation for hitscan weapons; consult the external agent on the options
+     ⚠ game_architect wants to consult the external agent (it can read the workspace):
+         agy: Goal: lag compensation for hitscan weapons in server/sim.py ...
+     Allow? [y/N/a=allow all for this session]: y
+   ```
+
+   To switch it off, set `EXTERNAL_AGENT=off` (or `EXTERNAL_AGENT_CMD=` to empty).
+
 ## Remote deploy
 
-The `deployer` role (no flow entry in any preset: `/hire deployer`, then `@ship ...` or `@deployer ...`)
-deploys the finished app to a server over SSH with two tools:
+The `deployer` role (optional in `app`, `game` and `devops`, with no flow entry: `/hire deployer`, then
+`@ship ...` or `@deployer ...`) deploys the finished app to a server over SSH with two tools. Only this
+role gets them, so no pipeline can reach a server on its own:
 
 - `remote_upload(target, delete=False)` rsyncs `workspace/` to the target's directory (created if needed).
   It never uploads `.env*` (except `.env.example`/`.sample`/`.template`), `*.pem`, `*.key`, `.git`,
@@ -280,6 +343,80 @@ Safety:
   best effort; rely on the server's permissions.
 - At most `REMOTE_EXEC_MAX_PER_TURN` commands per agent turn. Every call (target, command, exit code,
   duration) is appended to `REMOTE_AUDIT_LOG` as one JSON line.
+
+### Setup example
+
+A staging server at `10.0.0.5` running the app with rootless Podman compose, deployed to `/srv/app` by a
+`deploy` user. The server needs `rsync` and `timeout` (coreutils).
+
+1. On the server (once, as an admin):
+
+   ```bash
+   sudo apt install rsync podman podman-compose      # or your distro's equivalents
+   sudo useradd --create-home --shell /bin/bash deploy
+   sudo mkdir -p /srv/app && sudo chown deploy:deploy /srv/app
+   sudo loginctl enable-linger deploy                 # rootless containers keep running after logout
+   # Secrets live only on the server; uploads never overwrite this file.
+   sudo -u deploy sh -c 'umask 077; cat > /srv/app/.env'   # paste the values, then Ctrl+D
+   ```
+
+   Only if the deploy needs root for one command (e.g. a systemd service), allow exactly that command
+   with `sudo visudo -f /etc/sudoers.d/deploy`:
+
+   ```text
+   deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart app
+   ```
+
+   Avoid adding `deploy` to the `docker` group: that is equivalent to root on the server.
+
+2. On your machine: a key for the deploy user. SSH runs in batch mode, so a key with a passphrase must be
+   loaded in your ssh-agent (`ssh-add`). The first connection stores the host key in `known_hosts`;
+   the last command must work without any prompt.
+
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_deploy
+   ssh-copy-id -i ~/.ssh/id_ed25519_deploy.pub deploy@10.0.0.5
+   ssh -o BatchMode=yes -i ~/.ssh/id_ed25519_deploy deploy@10.0.0.5 true && echo OK
+   ```
+
+   For a custom port, user or key, use an alias in `~/.ssh/config` and name it in the target:
+
+   ```text
+   Host staging-box
+       HostName 10.0.0.5
+       Port 2222
+       User deploy
+       IdentityFile ~/.ssh/id_ed25519_deploy
+       IdentitiesOnly yes
+   ```
+
+3. In `.env`:
+
+   ```dotenv
+   # name=host:/absolute/path, separated by commas; host is user@host or a ~/.ssh/config alias.
+   REMOTE_TARGETS="staging=staging-box:/srv/app,prod=deploy@prod.example.com:/srv/app"
+   REMOTE_EXEC=ask                 # ask (default) | off
+   REMOTE_TIMEOUT_SEC=900          # per command or upload; image builds can be slow
+   REMOTE_EXEC_MAX_PER_TURN=15
+   REMOTE_AUDIT_LOG=remote_audit.log
+   ```
+
+4. Deploy from the chat. You approve each upload and command, and see the resolved host and path:
+
+   ```text
+   you: /hire deployer
+   you: @ship deploy to staging
+     · deployer → read_file(compose.yaml)
+     ⚠ deployer wants to run on a REMOTE server:
+         staging (staging-box:/srv/app): upload workspace/ (secrets and caches excluded)
+     Allow? [y/N]: y
+     ⚠ deployer wants to run on a REMOTE server:
+         staging (staging-box:/srv/app): podman-compose up -d --build
+     Allow? [y/N]: y
+     ...
+   ```
+
+   Review what ran afterwards with `jq . remote_audit.log`.
 
 ## Sandbox
 
