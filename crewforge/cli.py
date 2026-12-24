@@ -102,7 +102,10 @@ def _describe_tool_call(call: dict) -> str:
         return f"remote_upload({args.get('target')}{', delete' if args.get('delete') else ''})"
     key = next((k for k in ("path", "command", "query", "prompt") if k in args), None)
     detail = _short(args[key]) if key else ""
-    suffix = " [network]" if call["name"] == "run_in_podman" and args.get("network") else ""
+    tags = [args["profile"]] if call["name"] == "run_in_podman" and args.get("profile") else []
+    if call["name"] == "run_in_podman" and args.get("network"):
+        tags.append("network")
+    suffix = f" [{', '.join(tags)}]" if tags else ""
     return f"{call['name']}({detail}){suffix}"
 
 

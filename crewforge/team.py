@@ -12,7 +12,7 @@ use are generated from the flow and the current roster, so role prompts never na
 import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -20,6 +20,7 @@ import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from .config import FINISH, _env_int, _env_str, settings
+from .sandbox import DEFAULT_PROFILE, SandboxProfile, load_profiles
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class AgentConfig:
     local_tools: tuple[str, ...] = ()
     max_tool_steps: int = 15
     aliases: tuple[str, ...] = ()
+    sandbox_profiles: tuple[str, ...] = ()  # run_in_podman profiles; the first is the default
 
 
 class _Strict(BaseModel):
@@ -66,6 +68,7 @@ class RoleSpec(_Strict):
     mcp_servers: list[str] = []
     max_tool_steps: int | None = Field(default=None, ge=1)
     aliases: list[str] = []
+    sandbox_profiles: list[str] = []
 
 
 class Outcome(_Strict):
@@ -154,6 +157,7 @@ def load_role(path: Path) -> AgentConfig:
         local_tools=tuple(spec.tools),
         max_tool_steps=_env_int(f"{env}_MAX_TOOL_STEPS", spec.max_tool_steps or settings.max_tool_steps),
         aliases=tuple(a.lower() for a in spec.aliases),
+        sandbox_profiles=tuple(spec.sandbox_profiles),
     )
 
 
@@ -206,6 +210,11 @@ def team_errors(team: TeamPreset, roles: Mapping[str, AgentConfig]) -> list[str]
 class Catalog:
     roles: dict[str, AgentConfig]
     teams: dict[str, TeamPreset]
+    profiles: dict[str, SandboxProfile] = field(default_factory=lambda: {DEFAULT_PROFILE: SandboxProfile()})
+
+    def sandbox_profiles(self, role: str) -> list[str]:
+        """Profiles a role may use in run_in_podman; the first is its default."""
+        return list(self.roles[role].sandbox_profiles) or [next(iter(self.profiles))]
 
     def team(self, name: str | None) -> TeamPreset:
         preset = self.teams.get(name or settings.team)
@@ -224,13 +233,16 @@ class Catalog:
         return (active or matches or [None])[0]
 
 
-def load_catalog(roles_dir: Path | None = None, teams_dir: Path | None = None) -> Catalog:
-    """Load and validate all roles and team presets. Raises TeamConfigError listing every problem."""
+def load_catalog(
+    roles_dir: Path | None = None, teams_dir: Path | None = None, profiles_file: Path | None = None
+) -> Catalog:
+    """Load and validate all roles, team presets and sandbox profiles. Raises TeamConfigError listing
+    every problem."""
     from .tools import LOCAL_TOOLS
 
     roles_dir = roles_dir or settings.roles_dir
     teams_dir = teams_dir or settings.teams_dir
-    errors: list[str] = []
+    profiles, errors = load_profiles(profiles_file)
 
     roles: dict[str, AgentConfig] = {}
     for path in sorted(roles_dir.glob("*.md")):
@@ -242,6 +254,11 @@ def load_catalog(roles_dir: Path | None = None, teams_dir: Path | None = None) -
         unknown = [t for t in role.local_tools if t not in LOCAL_TOOLS]
         if unknown:
             errors.append(f"{path}: unknown tools {unknown}; available: {sorted(LOCAL_TOOLS)}")
+        if role.sandbox_profiles and "run_in_podman" not in role.local_tools:
+            errors.append(f"{path}: sandbox_profiles needs the run_in_podman tool")
+        unknown = [p for p in role.sandbox_profiles if p not in profiles]
+        if unknown and profiles:
+            errors.append(f"{path}: unknown sandbox profiles {unknown}; available: {sorted(profiles)}")
         roles[role.name] = role
     if not roles:
         errors.append(f"No roles (*.md) found in {roles_dir}")
@@ -266,7 +283,7 @@ def load_catalog(roles_dir: Path | None = None, teams_dir: Path | None = None) -
 
     if errors:
         raise TeamConfigError("Invalid role/team configuration:\n- " + "\n- ".join(errors))
-    return Catalog(roles, teams)
+    return Catalog(roles, teams, profiles)
 
 
 _catalog: Catalog | None = None

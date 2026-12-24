@@ -123,6 +123,7 @@ temperature: 0.4                                    # default 0.2
 tools: [list_files, search_files, read_file, write_file]   # also run_in_podman, web_search, view_image, generate_image, consult_external, remote_upload, remote_exec
 mcp_servers: []                                     # keys of MCP_SERVERS in crewforge/config.py
 max_tool_steps: 20                                  # default MAX_TOOL_STEPS
+sandbox_profiles: [python]                          # run_in_podman profiles, first is the default
 aliases: [story, writer]                            # @story works too
 ---
 You are a Narrative Designer...
@@ -420,13 +421,68 @@ A staging server at `10.0.0.5` running the app with rootless Podman compose, dep
 
 ## Sandbox
 
-`run_in_podman` runs commands in `PODMAN_IMAGE` with the workspace mounted at `/workspace`. The container:
+`run_in_podman` runs commands in a Podman container with the workspace mounted at `/workspace`. The
+container:
 
 - runs as your user (`--userns=keep-id`), with all capabilities dropped and a read-only root filesystem;
 - has no network unless allowed (see `SANDBOX_NETWORK`);
-- activates a persistent virtualenv at `workspace/.sandbox-venv`, so dependencies installed once
-  (with network) stay available for later offline test runs;
-- is killed when it exceeds `PODMAN_TIMEOUT_SEC`.
+- uses the image, memory, CPU, process and time limits of the chosen sandbox profile;
+- in Python profiles, activates a persistent virtualenv at `workspace/.sandbox-venv`, so dependencies
+  installed once (with network) stay available for later offline test runs;
+- is killed when it exceeds the profile's timeout.
+
+### Sandbox profiles
+
+Profiles in [`sandbox/profiles.yaml`](sandbox/profiles.yaml) (`SANDBOX_PROFILES`) define what a sandbox
+run uses. The model only picks a profile name through `run_in_podman(command, network, profile)`; images
+and limits are yours to set. The shipped profiles:
+
+| Profile | Image | Limits | For |
+| --- | --- | --- | --- |
+| `python` | `PODMAN_IMAGE` (`python:3.12-slim`) | 512m, 1 CPU, 128 pids, `PODMAN_TIMEOUT_SEC` | Python, with the persistent venv |
+| `node` | `node:22-slim` | 2g, 2 CPUs, 512 pids | npm/TypeScript; npm cache in `.cache/npm` |
+| `android` | `localhost/crewforge-android` (built locally) | 6g, 4 CPUs, 4096 pids, 1g `/tmp`, 900s | Kotlin/Java Android apps with Gradle; SDK and Gradle caches in `.cache/` |
+
+A role lists the profiles it may use in its front matter; the first is its default. `coder`,
+`code_reviewer` and `playtester` have `[python, node, android]`; roles without the list get the first
+profile in the file (`python`). Each role's `run_in_podman` description lists its profiles with their
+descriptions, which tell the model how to build and test there.
+
+```yaml
+sandbox_profiles: [python, node, android]   # in roles/<role>.md
+```
+
+A profile can set `description`, `image`, `memory`, `cpus`, `pids`, `tmpfs` (size of `/tmp`), `timeout`,
+`venv` (`""` for images without Python), `setup` (a shell snippet run before every command; exit 98 if
+it fails) and `env`. Unknown keys, bad sizes and unknown profile names in roles are reported at startup
+and on `/team reload`. Without the file there is one `default` profile built from the `PODMAN_*` and
+`SANDBOX_*` settings.
+
+Caches belong under `workspace/.cache`: it survives between runs, so a dependency download with network
+is needed only once, and it is never listed, searched or uploaded (neither are `.gradle` and `.kotlin`).
+
+Android:
+
+```bash
+scripts/sandbox-images.sh build android        # JDK 17, Android SDK platform 36, build-tools 36.0.0
+scripts/sandbox-images.sh build android --build-arg ANDROID_PLATFORM=35 --build-arg BUILD_TOOLS=35.0.0
+scripts/sandbox-images.sh list                 # which local images are built
+```
+
+- The image's SDK is read-only, so the profile's `setup` copies it once to `workspace/.cache/android-sdk`
+  (writable, about 600 MB). On a build with network, Gradle installs the platform and build-tools the
+  project needs there; `--build-arg`s only change what is preinstalled. Use `--build-arg JDK=21` for
+  projects that need a newer JDK.
+- The first build needs network (`network=True`) to download Gradle, the dependencies and missing SDK
+  packages; later builds run offline with `--offline`. Expect about 1.5 GB of caches per workspace.
+- Unit tests, lint and `assembleDebug` work. Instrumented tests (`connectedAndroidTest`) and emulators
+  need KVM and do not run in the sandbox.
+- Images named `localhost/...` are never pulled; when one is missing, the agent is told to ask you to
+  build it.
+
+To add a stack (e.g. Go, Rust, .NET), add a profile with a registry image, or put
+`sandbox/<name>.Containerfile` next to the others, build it with `scripts/sandbox-images.sh build <name>`
+and use `image: localhost/crewforge-<name>:latest`. Then add the profile to the roles that need it.
 
 ## Configuration
 
@@ -459,10 +515,11 @@ All settings can be put in `.env` or exported.
 | `REMOTE_EXEC` | `ask` | `off`: no remote tools; `ask`: prompt you for every remote call (no allow-all). |
 | `REMOTE_TIMEOUT_SEC` / `REMOTE_EXEC_MAX_PER_TURN` | `600` / `15` | Per remote command or upload / remote commands per agent turn. |
 | `REMOTE_AUDIT_LOG` | `remote_audit.log` | JSON-lines log of every remote call. |
-| `PODMAN_IMAGE` | `python:3.12-slim` | Sandbox image (a prebuilt image with your test deps also works). |
-| `PODMAN_TIMEOUT_SEC` | `60` | Sandbox command timeout. |
+| `PODMAN_IMAGE` | `python:3.12-slim` | Sandbox image of profiles without `image` (the `python` profile). |
+| `PODMAN_TIMEOUT_SEC` | `60` | Sandbox command timeout of profiles without `timeout`. |
 | `SANDBOX_USERNS` | `keep-id` | Podman user namespace; set empty for rootful Podman. |
-| `SANDBOX_VENV` | `/workspace/.sandbox-venv` | Persistent venv path in the container; empty disables it. |
+| `SANDBOX_VENV` | `/workspace/.sandbox-venv` | Persistent venv path of profiles without `venv`; empty disables it. |
+| `SANDBOX_PROFILES` | `sandbox/profiles.yaml` | Sandbox profiles file (see [Sandbox profiles](#sandbox-profiles)). |
 | `MAX_TURNS_PER_USER_MESSAGE` | `12` | Agent turns per user message, for teams without `max_turns`. |
 | `MAX_<LOOP>_ROUNDS` | `loops` in the team file | Per-message cap of a flow loop, e.g. `MAX_REVISION_ROUNDS=5` (fix cycles), `MAX_DESIGN_ROUNDS=1`. |
 | `MAX_TOOL_STEPS` | `15` | Tool rounds per agent turn; the agent is warned 2 rounds before the end, then must summarize. |
@@ -489,6 +546,8 @@ uv run ruff check .
 Code layout in `crewforge/`: `config.py` (settings), `team.py` (role/team loading, validation, flow
 helpers), `tools.py` (workspace tools, sandbox, web search), `images.py` (`view_image`, `generate_image`),
 `external.py` (`consult_external`), `remote.py` (`remote_upload`, `remote_exec`), `subproc.py` (host
-commands with timeout and cleanup), `workspace.py` (path and secret-file checks, output truncation),
+commands with timeout and cleanup), `sandbox.py` (sandbox profiles), `workspace.py` (path and
+secret-file checks, output truncation),
 `approvals.py` (approval policy and per-turn limits), `context.py` (per-agent history), `agents.py`,
-`supervisor.py` (flow routing), `graph.py`, `cli.py`. Roles are in `roles/`, team presets in `teams/`.
+`supervisor.py` (flow routing), `graph.py`, `cli.py`. Roles are in `roles/`, team presets in `teams/`,
+sandbox profiles and Containerfiles in `sandbox/`.

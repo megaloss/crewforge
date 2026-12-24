@@ -15,7 +15,7 @@ from .remote import REMOTE_TOOLS, with_targets
 from .state import TeamState
 from .supervisor import build_supervisor_node
 from .team import catalog
-from .tools import LOCAL_TOOLS
+from .tools import LOCAL_TOOLS, sandbox_tool
 
 log = logging.getLogger(__name__)
 
@@ -54,8 +54,14 @@ def tools_for_agent(name: str, tools_by_server: dict[str, list[BaseTool]]) -> li
         **dict.fromkeys(REMOTE_TOOLS, settings.remote_exec if settings.remote_targets else "off"),
     }
     for t in config.local_tools:
-        if modes.get(t) != "off":
-            tools.append(with_targets(LOCAL_TOOLS[t]) if t in REMOTE_TOOLS else LOCAL_TOOLS[t])
+        if modes.get(t) == "off":
+            continue
+        if t == "run_in_podman":
+            tools.append(sandbox_tool(catalog().sandbox_profiles(name)))
+        elif t in REMOTE_TOOLS:
+            tools.append(with_targets(LOCAL_TOOLS[t]))
+        else:
+            tools.append(LOCAL_TOOLS[t])
     return tools
 
 

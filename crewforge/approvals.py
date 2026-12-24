@@ -143,7 +143,8 @@ def _approval(call: dict) -> tuple[str, str]:
     if call["name"] in MCP_WRITE_TOOLS:
         detail = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return "mcp_write_approval", f"{MCP_WRITE_TOOLS[call['name']]}: {call['name']}({detail})"
-    return "network_approval", args.get("command")
+    profile = args.get("profile")
+    return "network_approval", f"[{profile}] {args.get('command')}" if profile else args.get("command")
 
 
 def approval_requests(messages: Sequence[AnyMessage]) -> list[dict]:

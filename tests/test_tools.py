@@ -1,8 +1,13 @@
 import asyncio
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from crewforge import tools
+from crewforge.approvals import approval_requests
+from crewforge.config import settings
+from crewforge.graph import tools_for_agent
+from crewforge.sandbox import SandboxProfile
 from crewforge.tools import (
     build_podman_cmd,
     list_files,
@@ -85,6 +90,65 @@ def test_timeout_kills_container(isolated_settings, monkeypatch):
     assert "timed out" in out
     assert calls[1][:2] == ("podman", "kill") and calls[1][2] == calls[0][calls[0].index("--name") + 1]
 
+
+
+def test_profile_sets_image_limits_env_and_skips_the_venv():
+    profile = SandboxProfile(
+        image="localhost/crewforge-android:latest", memory="6g", cpus=4, pids=4096, tmpfs="1g", venv="",
+        env={"GRADLE_USER_HOME": "/workspace/.cache/gradle"}, setup="seed-sdk",
+    )
+    cmd = build_podman_cmd("./gradlew test", network=False, container_name="c1", profile=profile)
+    for flag in ["--memory=6g", "--cpus=4", "--pids-limit=4096", "--pull=never", "--network=none",
+                 "GRADLE_USER_HOME=/workspace/.cache/gradle", "/tmp:rw,exec,nosuid,nodev,size=1g"]:
+        assert flag in cmd
+    assert cmd[-4:-1] == ["localhost/crewforge-android:latest", "sh", "-c"]
+    assert cmd[-1].startswith("{\nseed-sdk\n} || {") and cmd[-1].endswith("exit 98; }\n./gradlew test")
+
+    # The default profile keeps the old behavior: PODMAN_IMAGE, small limits, the persistent venv.
+    default = build_podman_cmd("pytest", network=False, container_name="c1")
+    assert "--memory=512m" in default and "--pull=never" not in default
+    assert default[-4] == settings.podman_image and "python -m venv" in default[-1]
+
+
+class _Proc:
+    def __init__(self, code=0, err=b""):
+        self.returncode, self._err = code, err
+
+    async def communicate(self):
+        return b"ok", self._err
+
+
+def test_roles_only_use_their_sandbox_profiles(monkeypatch):
+    calls = []
+
+    async def fake_exec(*cmd, **kwargs):
+        calls.append(cmd)
+        return _Proc()
+
+    monkeypatch.setattr(tools.asyncio, "create_subprocess_exec", fake_exec)
+    coder = {t.name: t for t in tools_for_agent("coder", {})}["run_in_podman"]
+    devops = {t.name: t for t in tools_for_agent("devops", {})}["run_in_podman"]
+    assert "- python (default):" in coder.description and "- android:" in coder.description
+    assert "android" not in devops.description
+
+    out = asyncio.run(coder.ainvoke({"command": "./gradlew test", "profile": "android"}))
+    assert out.startswith("EXIT CODE: 0") and "localhost/crewforge-android:latest" in calls[0]
+    denied = asyncio.run(devops.ainvoke({"command": "./gradlew test", "profile": "android"}))
+    assert "unknown sandbox profile 'android'; you can use: python" in denied and len(calls) == 1
+
+    call = {"name": "run_in_podman", "args": {"command": "./gradlew build", "network": True,
+                                              "profile": "android"}, "id": "p0"}
+    [request] = approval_requests([AIMessage("", tool_calls=[call])])
+    assert request["detail"] == "[android] ./gradlew build"
+
+
+def test_missing_local_image_tells_the_user_how_to_build_it(monkeypatch):
+    async def fake_exec(*cmd, **kwargs):
+        return _Proc(125, b"Error: localhost/crewforge-android:latest: image not known")
+
+    monkeypatch.setattr(tools.asyncio, "create_subprocess_exec", fake_exec)
+    out = asyncio.run(run_in_podman.ainvoke({"command": "true", "profile": "android"}))
+    assert "scripts/sandbox-images.sh build android" in out
 
 @pytest.mark.parametrize("name", [".env", ".env.local", "certs/server.pem", "tls.key"])
 def test_read_file_blocks_secret_files(name):

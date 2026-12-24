@@ -115,6 +115,7 @@ class Settings:
     sandbox_network: str = "ask"
     sandbox_userns: str = "keep-id"
     sandbox_venv: str = "/workspace/.sandbox-venv"
+    sandbox_profiles_file: Path = PROJECT_ROOT / "sandbox" / "profiles.yaml"
 
     web_search: str = "ask"
     web_search_engine: str = "searxng"
@@ -197,6 +198,7 @@ class Settings:
             sandbox_network=network,
             sandbox_userns=os.getenv("SANDBOX_USERNS", d.sandbox_userns).strip(),
             sandbox_venv=os.getenv("SANDBOX_VENV", d.sandbox_venv).strip(),
+            sandbox_profiles_file=_env_path("SANDBOX_PROFILES", d.sandbox_profiles_file),
             web_search=web_search,
             web_search_engine=engine,
             web_search_fallback=fallback,

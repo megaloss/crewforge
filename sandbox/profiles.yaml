@@ -1,0 +1,54 @@
+# Sandbox profiles for run_in_podman. The model only picks a profile name; images and limits are set here.
+# Roles list the profiles they may use in their front matter (`sandbox_profiles: [python, android]`,
+# the first is their default); roles without that list get the first profile in this file.
+#
+# Keys (all optional): description (shown to the model), image (default PODMAN_IMAGE), memory, cpus,
+# pids, tmpfs (size of /tmp), timeout (seconds, default PODMAN_TIMEOUT_SEC), venv (persistent Python
+# venv, default SANDBOX_VENV; "" for images without Python), env (extra environment variables).
+# Images named localhost/... are built locally with `scripts/sandbox-images.sh build <profile>` and are
+# never pulled. Keep caches under /workspace/.cache: it persists between runs and is never listed,
+# searched or uploaded.
+
+python:
+  description: Python 3.12 with a persistent venv (pip install -r requirements.txt once with network=True, then run pytest offline).
+  # image: python:3.12-slim   (default: PODMAN_IMAGE)
+  memory: 512m
+  cpus: 1
+  pids: 128
+
+node:
+  description: >-
+    Node.js 22 and npm for JavaScript/TypeScript projects. Run `npm ci` once with network=True, then
+    `npm test` / `npm run build` / `npx tsc --noEmit` offline.
+  image: docker.io/library/node:22-slim
+  memory: 2g
+  cpus: 2
+  pids: 512
+  venv: ""
+  env:
+    npm_config_cache: /workspace/.cache/npm
+    npm_config_update_notifier: "false"
+
+android:
+  description: >-
+    Android apps in Kotlin/Java: JDK 17, Android SDK, Gradle through the project's ./gradlew. The first
+    build needs network=True: it downloads Gradle, the dependencies and any SDK platform or build-tools
+    the project needs (into .cache/): `./gradlew --no-daemon --console=plain testDebugUnitTest`.
+    Later runs work offline: `./gradlew --no-daemon --offline --console=plain testDebugUnitTest lintDebug
+    assembleDebug`. No emulator: never run connectedAndroidTest or other instrumented tests.
+  image: localhost/crewforge-android:latest
+  memory: 6g
+  cpus: 4
+  pids: 4096
+  tmpfs: 1g
+  timeout: 900
+  venv: ""
+  # The image's SDK is read-only; a writable copy in the workspace lets Gradle add the packages a
+  # project needs (other compileSdk or build-tools) on a build with network.
+  setup: '[ -d "$ANDROID_HOME/licenses" ] || { mkdir -p "$ANDROID_HOME" && cp -a /opt/android-sdk/. "$ANDROID_HOME"; }'
+  env:
+    ANDROID_HOME: /workspace/.cache/android-sdk
+    ANDROID_SDK_ROOT: /workspace/.cache/android-sdk
+    GRADLE_USER_HOME: /workspace/.cache/gradle
+    GRADLE_OPTS: -Dorg.gradle.daemon=false
+    ANDROID_USER_HOME: /tmp/.android

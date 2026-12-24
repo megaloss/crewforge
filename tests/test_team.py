@@ -62,3 +62,36 @@ def test_team_instructions_name_the_team_and_where_written_files_go():
         "together with cybersec and the user."
     )
     assert "goes to cybersec if you wrote files, otherwise to the user." in text
+
+
+def test_sandbox_profiles_are_validated_with_the_roles(tmp_path):
+    _write(tmp_path / "roles/coder.md", ROLE.format(name="coder"))
+    _write(tmp_path / "roles/builder.md", "---\ndescription: d\nmodel: m\ntools: [run_in_podman]\n"
+           "sandbox_profiles: [python, cobol]\n---\nhi\n")
+    _write(tmp_path / "roles/reader.md", "---\ndescription: d\nmodel: m\ntools: [read_file]\n"
+           "sandbox_profiles: [python]\n---\nhi\n")
+    _write(tmp_path / "teams/app.yaml", "purpose: p\nentry: [coder]\nroles: [coder]\n")
+    _write(tmp_path / "profiles.yaml", """
+python: {memory: 512m}
+big: {memory: lots, env: {"BAD-NAME": x}, gpu: true}
+""")
+
+    with pytest.raises(TeamConfigError) as err:
+        load_catalog(tmp_path / "roles", tmp_path / "teams", tmp_path / "profiles.yaml")
+
+    message = str(err.value)
+    for problem in [
+        "builder.md: unknown sandbox profiles ['cobol']",
+        "reader.md: sandbox_profiles needs the run_in_podman tool",
+        "big: memory: Value error, expected a size like 512m or 4g",
+        "env: Value error, invalid variable names ['BAD-NAME']",
+        "gpu: Extra inputs are not permitted",
+    ]:
+        assert problem in message
+
+
+def test_without_a_profiles_file_there_is_one_default_profile(tmp_path):
+    _write(tmp_path / "roles/coder.md", ROLE.format(name="coder"))
+    _write(tmp_path / "teams/app.yaml", "purpose: p\nentry: [coder]\nroles: [coder]\n")
+    cat = load_catalog(tmp_path / "roles", tmp_path / "teams", tmp_path / "missing.yaml")
+    assert list(cat.profiles) == ["default"] and cat.sandbox_profiles("coder") == ["default"]

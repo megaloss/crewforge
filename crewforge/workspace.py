@@ -12,7 +12,7 @@ SECRET_ALLOWED = {".env.example", ".env.sample", ".env.template"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 IGNORED_DIRS = {
     ".git", ".venv", "venv", ".sandbox-venv", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", "node_modules", ".tox",
+    ".mypy_cache", ".ruff_cache", "node_modules", ".tox", ".cache", ".gradle", ".kotlin",
 }
 # Characters that can rewrite or reorder what a terminal shows (\r, ANSI escapes, bidi overrides,
 # zero-width); newline and tab stay.

@@ -18,7 +18,9 @@ from .external import consult_external
 from .images import generate_image, view_image
 from .llm import make_openrouter_llm
 from .remote import remote_exec, remote_upload
+from .sandbox import SandboxProfile
 from .searxng import searxng_service
+from .team import catalog
 from .workspace import (  # noqa: F401
     IGNORED_DIRS,
     IMAGE_SUFFIXES,
@@ -178,39 +180,49 @@ def search_files(pattern: str, path: str = ".", glob: str = "", ignore_case: boo
 # ---------------------------------------------------------------------------
 # Podman sandbox
 # ---------------------------------------------------------------------------
-def build_podman_cmd(command: str, network: bool, container_name: str) -> list[str]:
+def build_podman_cmd(
+    command: str, network: bool, container_name: str, profile: SandboxProfile | None = None
+) -> list[str]:
+    profile = profile or next(iter(catalog().profiles.values()))
     cmd = [
         "podman", "run", "--rm",
         "--name", container_name,
         "-v", f"{workspace_root()}:/workspace:Z",  # :Z handles SELinux relabeling
         "-w", "/workspace",
-        "--memory=512m",
-        "--cpus=1",
-        "--pids-limit=128",
+        f"--memory={profile.memory}",
+        f"--cpus={profile.cpus:g}",
+        f"--pids-limit={profile.pids}",
         "--security-opt=no-new-privileges",
         "--cap-drop=ALL",
         "--read-only",
-        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m",
+        "--tmpfs", f"/tmp:rw,exec,nosuid,nodev,size={profile.tmpfs}",
         "-e", "HOME=/tmp",
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1",
     ]
+    for key, value in profile.env.items():
+        cmd += ["-e", f"{key}={value}"]
+    if profile.local_only:
+        cmd.append("--pull=never")
     if settings.sandbox_userns:
         cmd.append(f"--userns={settings.sandbox_userns}")
     if not network:
         cmd.append("--network=none")
 
     script = command
-    if settings.sandbox_venv:
+    if profile.setup.strip():
+        failed = "{ echo 'sandbox profile setup failed' >&2; exit 98; }"
+        script = f"{{\n{profile.setup.strip()}\n}} || {failed}\n{script}"
+    if profile.resolved_venv:
         # A venv inside the mounted workspace keeps installed packages between runs,
         # so dependencies only need network once.
-        venv = shlex.quote(settings.sandbox_venv)
+        venv = shlex.quote(profile.resolved_venv)
         script = (
             f"[ -x {venv}/bin/python ] || python -m venv {venv} >/dev/null || exit 97\n"
             f". {venv}/bin/activate\n"
-            f"{command}"
+            f"{script}"
         )
-    cmd.extend([settings.podman_image, "sh", "-c", script])
+    cmd.extend([profile.resolved_image, "sh", "-c", script])
     return cmd
 
 
@@ -236,17 +248,14 @@ async def _stop(proc: asyncio.subprocess.Process, name: str) -> None:
     await proc.wait()
 
 
-@tool
-async def run_in_podman(command: str, network: bool = False) -> str:
-    """
-    Execute a shell command or test suite inside an isolated Podman container.
-    The workspace directory is mounted at /workspace (the working directory) and a
-    persistent virtualenv is activated, so `pip install` results survive between runs.
-    Set network=True only for commands that need internet (e.g. `pip install`);
-    the host may deny it.
-    """
-    name = f"crewforge-sandbox-{uuid.uuid4().hex[:12]}"
-    cmd = build_podman_cmd(command, network, name)
+async def _run_sandbox(command: str, network: bool, profile: str, allowed: list[str]) -> str:
+    name = profile.strip() or allowed[0]
+    if name not in allowed:
+        return f"Error: unknown sandbox profile {profile!r}; you can use: {', '.join(allowed)}."
+    chosen = catalog().profiles[name]
+    timeout = chosen.resolved_timeout
+    container = f"crewforge-sandbox-{uuid.uuid4().hex[:12]}"
+    cmd = build_podman_cmd(command, network, container, chosen)
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -255,23 +264,56 @@ async def run_in_podman(command: str, network: bool = False) -> str:
         return SANDBOX_HOST_ERROR
 
     try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=settings.podman_timeout_sec
-        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError:
-        await _stop(proc, name)
-        return f"Error: command timed out after {settings.podman_timeout_sec}s (container killed)."
+        await _stop(proc, container)
+        return f"Error: command timed out after {timeout:g}s (container killed)."
     except asyncio.CancelledError:
         # Killing only the podman client would leave the container running.
-        await asyncio.shield(_stop(proc, name))
+        await asyncio.shield(_stop(proc, container))
         raise
 
+    errors = stderr.decode(errors="replace").strip()
+    if chosen.local_only and proc.returncode == 125 and "image not known" in errors:
+        errors += (
+            f"\nHINT: the image for sandbox profile {name!r} is not built. Stop and ask the user to run "
+            f"`scripts/sandbox-images.sh build {name}`."
+        )
     output = (
         f"EXIT CODE: {proc.returncode}\n"
         f"STDOUT:\n{stdout.decode(errors='replace').strip() or '(empty)'}\n"
-        f"STDERR:\n{stderr.decode(errors='replace').strip() or '(empty)'}"
+        f"STDERR:\n{errors or '(empty)'}"
     )
     return truncate_middle(output, settings.max_tool_output_chars)
+
+
+@tool
+async def run_in_podman(command: str, network: bool = False, profile: str = "") -> str:
+    """
+    Execute a shell command or test suite inside an isolated Podman container.
+    The workspace directory is mounted at /workspace (the working directory). In profiles with
+    Python, a persistent virtualenv is activated, so `pip install` results survive between runs.
+    `profile` picks the sandbox image and limits (see the list below); empty means your default.
+    Set network=True only for commands that need internet (e.g. `pip install`, a first build that
+    downloads dependencies); the host may deny it.
+    """
+    return await _run_sandbox(command, network, profile, list(catalog().profiles))
+
+
+def sandbox_tool(profiles: list[str]) -> BaseTool:
+    """run_in_podman limited to `profiles` (the first is the default), listing them in its description."""
+    known = catalog().profiles
+    lines = []
+    for i, name in enumerate(profiles):
+        p = known[name]
+        about = " ".join(p.description.split()) or "no description"
+        lines.append(f"- {name}{' (default)' if i == 0 else ''}: {about} [image {p.resolved_image}]")
+
+    async def run(command: str, network: bool = False, profile: str = "") -> str:
+        return await _run_sandbox(command, network, profile, profiles)
+
+    description = f"{run_in_podman.description}\nSandbox profiles:\n" + "\n".join(lines)
+    return run_in_podman.model_copy(update={"coroutine": run, "description": description})
 
 
 # ---------------------------------------------------------------------------
