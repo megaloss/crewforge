@@ -82,7 +82,8 @@ requests through the `git` MCP server). Security findings loop back to the engin
   at the cap control returns to you. The run also stops after the team's `max_turns` agent turns
   (default `MAX_TURNS_PER_USER_MESSAGE`).
 - A hired role without a flow entry in the team is a consultant: it answers when addressed, then hands
-  back to you.
+  back to you. `deployer` is meant to be used this way: `/hire deployer`, then `@ship deploy to staging`
+  when the work is done (see [Remote deploy](#remote-deploy)).
 
 Each agent runs its tool loop privately; only its final reply goes into the shared conversation.
 
@@ -113,7 +114,7 @@ A role file, e.g. `roles/narrative_designer.md` (the file name is the role name)
 description: writes story, quests and dialogue.   # shown to the router and in /team
 model: mistralai/mistral-5-nano
 temperature: 0.4                                    # default 0.2
-tools: [list_files, search_files, read_file, write_file]   # also run_in_podman, web_search, view_image, generate_image
+tools: [list_files, search_files, read_file, write_file]   # also run_in_podman, web_search, view_image, generate_image, consult_external, remote_upload, remote_exec
 mcp_servers: []                                     # keys of MCP_SERVERS in crewforge/config.py
 max_tool_steps: 20                                  # default MAX_TOOL_STEPS
 aliases: [story, writer]                            # @story works too
@@ -212,6 +213,74 @@ Limits:
 - All approvals for one agent step (searches and sandbox network) are asked together before any tool
   runs, so an approved command or search never runs twice.
 
+## External consultant
+
+Roles with `consult_external` in their `tools` (in the `app` team: `system_architect`, `coder` and
+`code_reviewer`) can ask a stronger external coding agent CLI for advice when they are stuck. The tool
+runs `EXTERNAL_AGENT_CMD` on the host with the role's prompt, in the `workspace/` directory, and returns
+its answer as an untrusted tool result. The default is [Antigravity CLI](https://antigravity.google/docs/cli/headless)
+in headless mode:
+
+```bash
+agy --mode plan --output-format json --print-timeout 5m -p "<prompt>"
+```
+
+- Log in once with an interactive `agy` session; headless runs reuse the cached credentials.
+- The external agent runs **outside the Podman sandbox** and can read the whole workspace, including
+  files `read_file` refuses (`.env`, keys). The default command pins Antigravity's read-only `plan` mode:
+  in headless mode, anything that needs approval (writes, risky commands) is denied. Never add
+  `--dangerously-skip-permissions`; add `permissions.deny` rules in `~/.gemini/antigravity-cli/settings.json`
+  for extra safety.
+- It gives advice only. The calling role applies changes itself with `write_file`, so routing, the tool
+  log and reviews keep working.
+- It cannot see the chat; the tool tells the role to write a self-contained prompt (goal, file paths,
+  what it tried, the question).
+- Other CLIs work too: the prompt is appended as the last argument, or put where `{prompt}` appears.
+  JSON answers with `response` (Antigravity) or `result` (Claude Code `--output-format json`) are
+  unwrapped; anything else is used as plain text. Examples: `claude -p --output-format json`,
+  `codex exec`.
+- `EXTERNAL_AGENT=ask` (default) asks before each call and shows the full prompt; answer `a` to allow
+  all for the CLI session. At most `EXTERNAL_AGENT_MAX_PER_TURN` calls per agent turn; each is stopped
+  (with everything it started) after `EXTERNAL_AGENT_TIMEOUT_SEC` or on Ctrl+C.
+
+## Remote deploy
+
+The `deployer` role (no flow entry in any preset: `/hire deployer`, then `@ship ...` or `@deployer ...`)
+deploys the finished app to a server over SSH with two tools:
+
+- `remote_upload(target, delete=False)` rsyncs `workspace/` to the target's directory (created if needed).
+  It never uploads `.env*` (except `.env.example`/`.sample`/`.template`), `*.pem`, `*.key`, `.git`,
+  virtualenvs, `node_modules` or caches, and skips symlinks that point outside the workspace. With
+  `delete=True` remote files missing locally are removed, but excluded files such as the server's own
+  `.env` are kept.
+- `remote_exec(target, command)` runs one command in the target's directory, wrapped in the remote
+  `timeout` (coreutils) so it stops after `REMOTE_TIMEOUT_SEC` even if the connection drops.
+
+Set up:
+
+1. Define targets: `REMOTE_TARGETS="staging=deploy@10.0.0.5:/srv/app,prod=prod-box:/srv/app"` (host is
+   `user@host` or a `~/.ssh/config` alias, e.g. for a custom port; the path is absolute). The model only
+   picks a target name; it never chooses hosts, paths or SSH options. Without targets the tools are not
+   given to any role.
+2. Use key auth through your ssh-agent or `~/.ssh/config`, and add the host key to `known_hosts` first
+   (`ssh deploy@10.0.0.5 true`). SSH runs with `BatchMode=yes`, `StrictHostKeyChecking=yes`, no agent or
+   port forwarding and no TTY, so it never prompts.
+3. On the server, create a dedicated deploy user that can only do what deployment needs (e.g. run
+   Podman/Docker or `sudo -n systemctl restart app` via a NOPASSWD rule) and keep secrets in a server-side
+   `.env`. This is the real limit on what an agent can do.
+
+Safety:
+
+- `REMOTE_EXEC=ask` (default) asks before **every** remote call and shows the resolved host and path;
+  `a` (allow all) never applies to remote calls. `off` removes the tools. There is no `on`.
+- Remote output goes to the LLM provider, so commands that would print secrets are refused (`env`,
+  `printenv`, reading `.env`/key files, `docker inspect` without `--format`, `compose config`,
+  `kubectl get secret`), and `KEY=value` pairs whose name looks secret (`*PASSWORD*`, `*TOKEN*`,
+  `*SECRET*`, `*API_KEY*`, ...) and private key blocks are redacted from the output. These guards are
+  best effort; rely on the server's permissions.
+- At most `REMOTE_EXEC_MAX_PER_TURN` commands per agent turn. Every call (target, command, exit code,
+  duration) is appended to `REMOTE_AUDIT_LOG` as one JSON line.
+
 ## Sandbox
 
 `run_in_podman` runs commands in `PODMAN_IMAGE` with the workspace mounted at `/workspace`. The container:
@@ -246,6 +315,13 @@ All settings can be put in `.env` or exported.
 | `IMAGE_GEN_MAX_PER_TURN` / `VIEW_IMAGE_MAX_PER_TURN` | `4` / `8` | Image caps per agent turn. |
 | `IMAGE_TIMEOUT_SEC` | `180` | Per image generation request. |
 | `MCP_WRITES` | `ask` | MCP tools that may change something (commit, push, create PR): `off` removes them, `ask` prompts you per call, `on` allows. |
+| `EXTERNAL_AGENT` | `ask` | `off`: no `consult_external` tool; `ask`: prompt you per call; `on`: allow. |
+| `EXTERNAL_AGENT_CMD` | `agy --mode plan --output-format json --print-timeout 5m -p` | External agent command; the prompt is appended or replaces `{prompt}`. Empty disables the tool. |
+| `EXTERNAL_AGENT_TIMEOUT_SEC` / `EXTERNAL_AGENT_MAX_PER_TURN` | `360` / `2` | Per consultation / per agent turn. |
+| `REMOTE_TARGETS` | (none) | Deploy targets, `name=host:/abs/path` separated by commas; none disables the remote tools. |
+| `REMOTE_EXEC` | `ask` | `off`: no remote tools; `ask`: prompt you for every remote call (no allow-all). |
+| `REMOTE_TIMEOUT_SEC` / `REMOTE_EXEC_MAX_PER_TURN` | `600` / `15` | Per remote command or upload / remote commands per agent turn. |
+| `REMOTE_AUDIT_LOG` | `remote_audit.log` | JSON-lines log of every remote call. |
 | `PODMAN_IMAGE` | `python:3.12-slim` | Sandbox image (a prebuilt image with your test deps also works). |
 | `PODMAN_TIMEOUT_SEC` | `60` | Sandbox command timeout. |
 | `SANDBOX_USERNS` | `keep-id` | Podman user namespace; set empty for rootful Podman. |
@@ -275,5 +351,7 @@ uv run ruff check .
 
 Code layout in `crewforge/`: `config.py` (settings), `team.py` (role/team loading, validation, flow
 helpers), `tools.py` (workspace tools, sandbox, web search), `images.py` (`view_image`, `generate_image`),
-`workspace.py` (path and secret-file checks), `context.py` (per-agent history), `agents.py`,
+`external.py` (`consult_external`), `remote.py` (`remote_upload`, `remote_exec`), `subproc.py` (host
+commands with timeout and cleanup), `workspace.py` (path and secret-file checks, output truncation),
+`approvals.py` (approval policy and per-turn limits), `context.py` (per-agent history), `agents.py`,
 `supervisor.py` (flow routing), `graph.py`, `cli.py`. Roles are in `roles/`, team presets in `teams/`.

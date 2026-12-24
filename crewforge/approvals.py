@@ -1,5 +1,6 @@
 """Host-side policy for tools that reach the internet, cost money or change external systems: sandbox
-network, web search, image generation and MCP write actions, plus per-turn call limits.
+network, web search, image generation, external agent consultations, remote deploy commands and MCP
+write actions, plus per-turn call limits.
 
 Approvals are collected in one step *before* the tools run, so a resumed graph never
 re-executes a tool that already ran (LangGraph re-runs the whole interrupted node on resume).
@@ -12,6 +13,7 @@ from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from .config import settings
+from .remote import REMOTE_TOOLS, describe_call, precheck
 
 NETWORK_DENIED = (
     "Error: network access was denied by the host. "
@@ -26,7 +28,17 @@ MCP_DENIED = (
     "Error: the user denied this write action. Stop and list the remaining steps for the user, "
     "or ask the user."
 )
-DENIED = {"web_search": SEARCH_DENIED, "generate_image": IMAGE_DENIED}
+EXTERNAL_DENIED = "Error: the user denied this external consultation. Continue without it, or ask the user."
+REMOTE_DENIED = (
+    "Error: the user denied this remote action. Stop and tell the user what you wanted to run and why, "
+    "or ask the user."
+)
+DENIED = {
+    "web_search": SEARCH_DENIED,
+    "generate_image": IMAGE_DENIED,
+    "consult_external": EXTERNAL_DENIED,
+    **dict.fromkeys(REMOTE_TOOLS, REMOTE_DENIED),
+}
 # MCP tool name -> server, for tools that may change something (not marked read-only).
 MCP_WRITE_TOOLS: dict[str, str] = {}
 READ_WORDS = {"get", "list", "search", "read", "view", "find", "describe", "show", "status", "log", "diff"}
@@ -52,7 +64,15 @@ def register_mcp_tools(tools_by_server: dict) -> None:
     MCP_WRITE_TOOLS.clear()
     for server, tools in tools_by_server.items():
         MCP_WRITE_TOOLS.update({t.name: server for t in tools if not is_read_only(t)})
-LIMIT_LABELS = {"web_search": "web search", "generate_image": "image generation", "view_image": "view_image"}
+
+
+LIMIT_LABELS = {
+    "web_search": "web search",
+    "generate_image": "image generation",
+    "view_image": "view_image",
+    "consult_external": "external consultation",
+    "remote_exec": "remote command",
+}
 
 
 def _turn_limit(name: str) -> int | None:
@@ -60,6 +80,8 @@ def _turn_limit(name: str) -> int | None:
         "web_search": settings.web_search_max_per_turn,
         "generate_image": settings.image_gen_max_per_turn,
         "view_image": settings.view_image_max_per_turn,
+        "consult_external": settings.external_agent_max_per_turn,
+        "remote_exec": settings.remote_exec_max_per_turn,
     }.get(name)
 
 
@@ -76,6 +98,11 @@ def _mode(call: dict) -> str | None:
         return settings.web_search
     if call["name"] == "generate_image":
         return settings.image_gen
+    if call["name"] == "consult_external":
+        return settings.external_agent
+    if call["name"] in REMOTE_TOOLS:
+        # Calls the tool rejects anyway (unknown target, secret-printing command) run without asking.
+        return None if precheck(call) else settings.remote_exec
     if call["name"] in MCP_WRITE_TOOLS:
         return settings.mcp_writes
     if call["name"] == "run_in_podman" and call.get("args", {}).get("network"):
@@ -108,6 +135,11 @@ def _approval(call: dict) -> tuple[str, str]:
         refs = args.get("references") or []
         edit = f" (editing {', '.join(refs)})" if refs else ""
         return "image_approval", f"{args.get('path')}{edit} with {settings.image_model}: {args.get('prompt')}"
+    if call["name"] == "consult_external":
+        command = settings.external_agent_cmd.split(maxsplit=1)[0] if settings.external_agent_cmd else "?"
+        return "external_agent_approval", f"{command}: {args.get('prompt')}"
+    if call["name"] in REMOTE_TOOLS:
+        return "remote_approval", describe_call(call)
     if call["name"] in MCP_WRITE_TOOLS:
         detail = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return "mcp_write_approval", f"{MCP_WRITE_TOOLS[call['name']]}: {call['name']}({detail})"

@@ -37,6 +37,7 @@ from .team import (
     reload_catalog,
     save_team,
 )
+from .workspace import escape_control_chars
 
 log = logging.getLogger("crewforge")
 DEFAULT_THREAD = "vibecoder-session-1"
@@ -95,7 +96,11 @@ def _describe_tool_call(call: dict) -> str:
         return f"search_files({_short(args.get('pattern', ''), 60)!r} in {where})"
     if call["name"] == "view_image":
         return f"view_image({_short(', '.join(args.get('paths') or []))})"
-    key = next((k for k in ("path", "command", "query") if k in args), None)
+    if call["name"] == "remote_exec":
+        return f"remote_exec({args.get('target')}: {_short(args.get('command', ''))})"
+    if call["name"] == "remote_upload":
+        return f"remote_upload({args.get('target')}{', delete' if args.get('delete') else ''})"
+    key = next((k for k in ("path", "command", "query", "prompt") if k in args), None)
     detail = _short(args[key]) if key else ""
     suffix = " [network]" if call["name"] == "run_in_podman" and args.get("network") else ""
     return f"{call['name']}({detail}){suffix}"
@@ -292,19 +297,23 @@ APPROVAL_PROMPTS = {
     "web_search_approval": "wants to search the web for:",
     "image_approval": "wants to generate an image (costs money):",
     "mcp_write_approval": "wants to run a WRITE action via MCP:",
+    "external_agent_approval": "wants to consult the external agent (it can read the workspace):",
+    "remote_approval": "wants to run on a REMOTE server:",
 }
 # Request types the user allowed for the rest of this CLI session with 'a'.
 ALWAYS_ALLOWED: set[str] = set()
-SESSION_ALLOWABLE = {"web_search_approval", "image_approval"}
+SESSION_ALLOWABLE = {"web_search_approval", "image_approval", "external_agent_approval"}
 
 
 def _ask_one(agent: str, request: dict, ask: Callable[[str], str]) -> bool:
     kind = request.get("type")
     title = f"{agent or 'Agent'} {APPROVAL_PROMPTS.get(kind, 'requests:')}"
+    # The user must see exactly what runs: escape characters that could redraw the terminal line.
+    detail = escape_control_chars(str(request.get("detail")))
     if kind in ALWAYS_ALLOWED:
-        print(f"  ✓ {title} {request.get('detail')} (allowed for this session)")
+        print(f"  ✓ {title} {detail} (allowed for this session)")
         return True
-    print(f"\n  ⚠ {title}\n      {request.get('detail')}")
+    print(f"\n  ⚠ {title}\n      {detail}")
     # Network access stays a per-command decision; searches can be allowed for the session.
     choices = "[y/N/a=allow all for this session]" if kind in SESSION_ALLOWABLE else "[y/N]"
     flush_typeahead()

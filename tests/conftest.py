@@ -30,6 +30,7 @@ SKILL_MARKERS = {
     "Sound Designer": "sound_designer",
     "Narrative Designer": "narrative_designer",
     "Build and Release Engineer": "game_release",
+    "Deployment Engineer": "deployer",
 }
 
 
@@ -83,4 +84,8 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "searxng_manage", False)
     monkeypatch.setattr(settings, "verbose", False)
     monkeypatch.setattr(settings, "team", "app")
+    monkeypatch.setattr(settings, "external_agent", "ask")
+    monkeypatch.setattr(settings, "remote_exec", "ask")
+    monkeypatch.setattr(settings, "remote_targets", {})
+    monkeypatch.setattr(settings, "remote_audit_log", tmp_path / "remote_audit.log")
     return settings

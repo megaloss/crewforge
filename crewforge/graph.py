@@ -11,6 +11,7 @@ from .agents import build_agent_node
 from .approvals import MCP_WRITE_TOOLS, register_mcp_tools
 from .config import FINISH, MCP_SERVERS, settings
 from .llm import LLMFactory, make_openrouter_llm
+from .remote import REMOTE_TOOLS, with_targets
 from .state import TeamState
 from .supervisor import build_supervisor_node
 from .team import catalog
@@ -46,8 +47,15 @@ def tools_for_agent(name: str, tools_by_server: dict[str, list[BaseTool]]) -> li
             t for t in tools_by_server.get(server, [])
             if not (settings.mcp_writes == "off" and t.name in MCP_WRITE_TOOLS)
         )
-    disabled = {"web_search": settings.web_search, "generate_image": settings.image_gen}
-    tools.extend(LOCAL_TOOLS[t] for t in config.local_tools if disabled.get(t) != "off")
+    modes = {
+        "web_search": settings.web_search,
+        "generate_image": settings.image_gen,
+        "consult_external": settings.external_agent if settings.external_agent_cmd else "off",
+        **dict.fromkeys(REMOTE_TOOLS, settings.remote_exec if settings.remote_targets else "off"),
+    }
+    for t in config.local_tools:
+        if modes.get(t) != "off":
+            tools.append(with_targets(LOCAL_TOOLS[t]) if t in REMOTE_TOOLS else LOCAL_TOOLS[t])
     return tools
 
 

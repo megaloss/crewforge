@@ -4,7 +4,8 @@
 """
 
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,8 +14,45 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 NETWORK_MODES = ("off", "ask", "on")
+# Remote commands are always approved one by one; there is no "on".
+REMOTE_MODES = ("off", "ask")
 SEARCH_ENGINES = ("searxng", "openrouter")
 FINISH = "FINISH"
+
+TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# user@host or an ~/.ssh/config alias; no leading "-" so it can never be read as an ssh/rsync option.
+TARGET_HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]*$")
+TARGET_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]*$")
+
+
+@dataclass(frozen=True)
+class RemoteTarget:
+    name: str
+    host: str
+    path: str
+
+    def __str__(self) -> str:
+        return f"{self.host}:{self.path}"
+
+
+def parse_remote_targets(raw: str) -> dict[str, RemoteTarget]:
+    """`staging=deploy@10.0.0.5:/srv/app,prod=prod-alias:/srv/app` -> {name: RemoteTarget}."""
+    targets: dict[str, RemoteTarget] = {}
+    for item in filter(None, re.split(r"[,\s]+", raw.strip())):
+        name, eq, rest = item.partition("=")
+        host, colon, path = rest.partition(":")
+        problem = (
+            "expected name=host:/absolute/path" if not (eq and colon)
+            else f"bad name {name!r} (lowercase letters, digits, - and _)" if not TARGET_NAME_RE.match(name)
+            else f"bad host {host!r}" if not TARGET_HOST_RE.match(host)
+            else f"bad path {path!r} (absolute, letters, digits, . _ - /)" if not TARGET_PATH_RE.match(path)
+            else f"duplicate target {name!r}" if name in targets
+            else ""
+        )
+        if problem:
+            raise ValueError(f"REMOTE_TARGETS: {item!r}: {problem}")
+        targets[name] = RemoteTarget(name, host, path.rstrip("/") or "/")
+    return targets
 
 
 def _env_str(name: str, default: str) -> str:
@@ -96,6 +134,17 @@ class Settings:
 
     mcp_writes: str = "ask"
 
+    external_agent: str = "ask"
+    external_agent_cmd: str = "agy --mode plan --output-format json --print-timeout 5m -p"
+    external_agent_timeout_sec: int = 360
+    external_agent_max_per_turn: int = 2
+
+    remote_exec: str = "ask"
+    remote_targets: dict[str, RemoteTarget] = field(default_factory=dict)
+    remote_timeout_sec: int = 600
+    remote_exec_max_per_turn: int = 15
+    remote_audit_log: Path = PROJECT_ROOT / "remote_audit.log"
+
     @classmethod
     def from_env(cls) -> "Settings":
         d = cls()
@@ -118,6 +167,12 @@ class Settings:
         mcp_writes = _env_str("MCP_WRITES", d.mcp_writes).lower()
         if mcp_writes not in NETWORK_MODES:
             raise ValueError(f"MCP_WRITES must be one of {NETWORK_MODES}, got {mcp_writes!r}")
+        external_agent = _env_str("EXTERNAL_AGENT", d.external_agent).lower()
+        if external_agent not in NETWORK_MODES:
+            raise ValueError(f"EXTERNAL_AGENT must be one of {NETWORK_MODES}, got {external_agent!r}")
+        remote_exec = _env_str("REMOTE_EXEC", d.remote_exec).lower()
+        if remote_exec not in REMOTE_MODES:
+            raise ValueError(f"REMOTE_EXEC must be one of {REMOTE_MODES}, got {remote_exec!r}")
         return cls(
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY", "").strip() or None,
             openrouter_base_url=_env_str("OPENROUTER_BASE_URL", d.openrouter_base_url),
@@ -157,6 +212,17 @@ class Settings:
             image_timeout_sec=_env_int("IMAGE_TIMEOUT_SEC", d.image_timeout_sec),
             view_image_max_per_turn=_env_int("VIEW_IMAGE_MAX_PER_TURN", d.view_image_max_per_turn),
             mcp_writes=mcp_writes,
+            external_agent=external_agent,
+            external_agent_cmd=os.getenv("EXTERNAL_AGENT_CMD", d.external_agent_cmd).strip(),
+            external_agent_timeout_sec=_env_int("EXTERNAL_AGENT_TIMEOUT_SEC", d.external_agent_timeout_sec),
+            external_agent_max_per_turn=_env_int(
+                "EXTERNAL_AGENT_MAX_PER_TURN", d.external_agent_max_per_turn
+            ),
+            remote_exec=remote_exec,
+            remote_targets=parse_remote_targets(os.getenv("REMOTE_TARGETS", "")),
+            remote_timeout_sec=_env_int("REMOTE_TIMEOUT_SEC", d.remote_timeout_sec),
+            remote_exec_max_per_turn=_env_int("REMOTE_EXEC_MAX_PER_TURN", d.remote_exec_max_per_turn),
+            remote_audit_log=_env_path("REMOTE_AUDIT_LOG", d.remote_audit_log),
         )
 
 

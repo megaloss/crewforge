@@ -14,35 +14,28 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, tool
 
 from .config import settings
+from .external import consult_external
 from .images import generate_image, view_image
 from .llm import make_openrouter_llm
+from .remote import remote_exec, remote_upload
 from .searxng import searxng_service
-from .workspace import IMAGE_SUFFIXES, _secret_error, is_secret, safe_path, workspace_root  # noqa: F401
+from .workspace import (  # noqa: F401
+    IGNORED_DIRS,
+    IMAGE_SUFFIXES,
+    _secret_error,
+    is_secret,
+    safe_path,
+    truncate_middle,
+    workspace_root,
+)
 
 log = logging.getLogger(__name__)
 
-IGNORED_DIRS = {
-    ".git", ".venv", "venv", ".sandbox-venv", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", "node_modules", ".tox",
-}
 SANDBOX_HOST_ERROR = "Error: 'podman' binary not found on host."
 
 MAX_SEARCH_RESULTS = 100
 MAX_SEARCH_FILE_BYTES = 1_000_000
 MAX_SEARCH_LINE_CHARS = 200
-
-
-def truncate_middle(text: str, limit: int) -> str:
-    """Keep the start and (mostly) the end of `text`; test summaries live at the end."""
-    if len(text) <= limit:
-        return text
-    marker = f"\n\n... [{len(text) - limit} chars truncated] ...\n\n"
-    budget = limit - len(marker)
-    if budget <= 0:
-        return text[:limit]
-    head = budget // 3
-    tail = budget - head
-    return text[:head] + marker + text[-tail:]
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +393,6 @@ LOCAL_TOOLS: dict[str, BaseTool] = {
     t.name: t
     for t in (
         write_file, read_file, list_files, search_files, run_in_podman, web_search,
-        view_image, generate_image,
+        view_image, generate_image, consult_external, remote_exec, remote_upload,
     )
 }

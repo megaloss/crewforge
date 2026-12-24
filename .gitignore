@@ -14,4 +14,5 @@ wheels/
 
 # Runtime data
 chat_history.sqlite*
+remote_audit.log
 workspace/

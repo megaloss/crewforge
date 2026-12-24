@@ -41,6 +41,20 @@ def test_tool_steps_can_be_set_per_role(monkeypatch):
     assert load_role(settings.roles_dir / "cybersec.md").max_tool_steps == settings.max_tool_steps
 
 
+def test_tool_budget_is_not_capped_by_the_team_recursion_limit(scripted, monkeypatch):
+    # 12 tool steps are 36+ graph steps in the agent loop, more than the team graph's limit (25).
+    monkeypatch.setitem(catalog().roles, "coder", replace(catalog().roles["coder"], max_tool_steps=12))
+    factory, _ = scripted({"coder": [*(list_call(i) for i in range(12)), AIMessage("Wrote nothing.")]})
+
+    async def go():
+        app = await build_app(InMemorySaver(), factory)
+        await app.ainvoke({"messages": [HumanMessage("@coder explore")]}, CONFIG)
+        return (await app.aget_state(CONFIG)).values
+
+    values = asyncio.run(go())
+    assert values["unfinished_agent"] == "coder" and "Wrote nothing." in values["messages"][-1].text
+
+
 def _call(name: str, call_id: str, **args) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 

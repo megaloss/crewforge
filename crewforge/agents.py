@@ -126,7 +126,8 @@ def tool_log(messages: Sequence) -> str:
     }
     entries: dict[str, list[str]] = {
         "read_file": [], "search_files": [], "web_search": [], "write_file": [],
-        "view_image": [], "generate_image": [],
+        "view_image": [], "generate_image": [], "consult_external": [], "remote_upload": [],
+        "remote_exec": [],
     }
     for m in messages:
         if not isinstance(m, ToolMessage) or m.status == "error" or m.tool_call_id not in calls:
@@ -149,6 +150,15 @@ def tool_log(messages: Sequence) -> str:
         elif call["name"] == "generate_image" and not m.text.startswith("Error:"):
             refs = args.get("references") or []
             item = args.get("path", "?") + (f" (from {', '.join(refs)})" if refs else "")
+        elif call["name"] == "consult_external" and not m.text.startswith("Error:"):
+            prompt = " ".join(str(args.get("prompt", "")).split())
+            item = repr(prompt if len(prompt) <= 60 else prompt[:57] + "...")
+        elif call["name"] in ("remote_exec", "remote_upload") and not m.text.startswith("Error:"):
+            exit_code = re.match(r"EXIT CODE: (-?\d+)", m.text)
+            status = f" (exit {exit_code.group(1)})" if exit_code else ""
+            what = str(args.get("command", "")) if call["name"] == "remote_exec" else "workspace"
+            what = what if len(what) <= 60 else what[:57] + "..."
+            item = f"{args.get('target', '?')}: {what}{status}"
         else:
             continue
         if item not in entries[call["name"]]:
@@ -161,6 +171,9 @@ def tool_log(messages: Sequence) -> str:
         "write_file": "Files written",
         "view_image": "Images viewed",
         "generate_image": "Images generated",
+        "consult_external": "External consultations",
+        "remote_upload": "Uploads",
+        "remote_exec": "Remote commands",
     }
     parts = [f"{labels[name]}: {', '.join(items)}" for name, items in entries.items() if items]
     return "Tool log: " + "; ".join(parts) if parts else ""
@@ -183,6 +196,9 @@ def resume_hint(note: str) -> str:
 
 def build_agent_node(config: AgentConfig, tools: list[BaseTool], llm_factory: LLMFactory):
     loop = build_agent_loop(config, tools, llm_factory)
+    # The loop would otherwise inherit the team graph's recursion_limit (sized for agent turns, not
+    # tool steps). Each tool step is 3 graph steps (model, approve, tools), plus the final reply.
+    loop_limit = {"recursion_limit": 3 * config.max_tool_steps + 10}
 
     async def agent_node(state: TeamState) -> dict:
         context = render_for_agent(state["messages"], config.name, settings.max_context_tokens)
@@ -196,7 +212,7 @@ def build_agent_node(config: AgentConfig, tools: list[BaseTool], llm_factory: LL
             context[-1] = HumanMessage(content=f"{context[-1].content}\n\n{resume_hint(own_notes[-1].text)}")
         team = current_team(state)
         instructions = team_instructions(team, config.name, active_roster(state, team))
-        result = await loop.ainvoke({"messages": context, "instructions": instructions})
+        result = await loop.ainvoke({"messages": context, "instructions": instructions}, loop_limit)
         private = result["messages"][len(context):]
         final = next((m for m in reversed(private) if isinstance(m, AIMessage)), None)
         text = (final.text.strip() if final else "") or EMPTY_REPLY
